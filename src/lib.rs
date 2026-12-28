@@ -17,7 +17,54 @@ pub use semantic::SemanticInfo;
 pub use type_checker::{TypeInfo, ValueType};
 pub use value::Value;
 
-use ast::Program;
+use ast::{Program, Stmt};
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Load a Mathlog file and recursively expand top-level `use "path";` imports.
+/// Relative paths are resolved against the importing file's directory, and
+/// already-loaded files are skipped to prevent duplicate definitions/cycles.
+pub fn load_program(path: impl AsRef<Path>) -> Result<Program> {
+    let mut visited = HashSet::new();
+    load_program_inner(path.as_ref(), &mut visited)
+}
+
+fn load_program_inner(path: &Path, visited: &mut HashSet<PathBuf>) -> Result<Program> {
+    let canonical = fs::canonicalize(path).map_err(|error| {
+        MathlogError::new(format!("cannot read '{}': {error}", path.display()))
+    })?;
+    let source = fs::read_to_string(&canonical).map_err(|error| {
+        MathlogError::new(format!("cannot read '{}': {error}", path.display()))
+    })?;
+    visited.insert(canonical.clone());
+    let program = parse(&source)?;
+    let base_dir = canonical.parent().unwrap_or_else(|| Path::new("."));
+    let mut statements = Vec::new();
+    for statement in program.statements {
+        match statement {
+            Stmt::Use { path: import_path, span } => {
+                let target = base_dir.join(&import_path);
+                let target_canonical = fs::canonicalize(&target).map_err(|error| {
+                    MathlogError::at(
+                        format!("cannot resolve use '{import_path}': {error}"),
+                        span,
+                    )
+                })?;
+                if visited.contains(&target_canonical) {
+                    continue;
+                }
+                let imported = load_program_inner(&target_canonical, visited)?;
+                statements.extend(imported.statements);
+            }
+            other => statements.push(other),
+        }
+    }
+    Ok(Program {
+        module: program.module,
+        statements,
+    })
+}
 
 #[derive(Clone, Debug)]
 pub struct Analysis {
@@ -299,5 +346,152 @@ mod tests {
         assert!(run_source("struct P { x: i32 } fn main() -> i32 { let p = P {}; return 0; }").is_err());
         // unknown type name in a declaration
         assert!(run_source("struct P { x: Nope } fn main() -> i32 { let p = P { x: 1 }; return 0; }").is_err());
+    }
+
+    #[test]
+    fn string_builtins_work() {
+        let source = r#"
+            fn main() -> i32 {
+                let s = "Mathlog";
+                print(char_at(s, 0));
+                print(str_slice(s, 0, 4));
+                print(str_contains(s, "log"));
+                print(str_contains(s, "xyz"));
+                return 0;
+            }
+        "#;
+        let result = run_source(source).unwrap();
+        assert_eq!(result.value, Value::I32(0));
+        assert_eq!(result.output, "M\nMath\ntrue\nfalse\n");
+    }
+
+    #[test]
+    fn rejects_invalid_string_builtin_calls() {
+        // out-of-bounds char_at
+        assert!(run_source(r#"fn main() -> i32 { print(char_at("hi", 5)); return 0; }"#).is_err());
+        // inverted slice range
+        assert!(run_source(r#"fn main() -> i32 { print(str_slice("hello", 3, 1)); return 0; }"#).is_err());
+        // negative index
+        assert!(run_source(r#"fn main() -> i32 { print(char_at("hi", -1)); return 0; }"#).is_err());
+        // wrong argument type for str_contains
+        assert!(run_source(r#"fn main() -> i32 { print(str_contains("hi", 1)); return 0; }"#).is_err());
+    }
+
+    #[test]
+    fn explicit_as_cast_works() {
+        let source = r#"
+            fn main() -> i32 {
+                let n: i32 = 5;
+                let f = n as f64;
+                print(f + 0.5);
+                let big: i64 = 42;
+                let small = big as i32;
+                print(small);
+                return 0;
+            }
+        "#;
+        let result = run_source(source).unwrap();
+        assert_eq!(result.value, Value::I32(0));
+        assert_eq!(result.output, "5.5\n42\n");
+    }
+
+    #[test]
+    fn rejects_invalid_as_cast() {
+        // string cannot be cast to i32
+        assert!(run_source(r#"fn main() -> i32 { let x = "hi" as i32; return 0; }"#).is_err());
+    }
+
+    #[test]
+    fn stdlib_core_functions_work() {
+        let stdlib = include_str!("../stdlib/core.mlog");
+        let source = format!(
+            r#"{stdlib}
+            fn main() -> i32 {{
+                print(abs_i64(-7));
+                print(min_i64(3, 9));
+                print(max_i64(3, 9));
+                print(clamp_i64(15, 0, 10));
+                print(is_even(8));
+                print(is_odd(7));
+                print(pow_i64(2, 10));
+                print(starts_with("Mathlog", "Math"));
+                print(ends_with("Mathlog", "log"));
+                return 0;
+            }}
+            "#
+        );
+        let result = run_source(&source).unwrap();
+        assert_eq!(result.value, Value::I32(0));
+        assert_eq!(
+            result.output,
+            "7\n3\n9\n10\ntrue\ntrue\n1024\ntrue\ntrue\n"
+        );
+    }
+
+    #[test]
+    fn use_import_loads_stdlib_core() {
+        let program = load_program("examples/stdlib_demo.mlog").unwrap();
+        let result = run_program(&program).unwrap();
+        assert_eq!(result.value, Value::I32(0));
+        assert_eq!(
+            result.output,
+            "42\n4\n10\n10\ntrue\n1024\ntrue\ntrue\n"
+        );
+    }
+
+    #[test]
+    fn mini_lexer_tokenizes_sample() {
+        let program = load_program("examples/mini_lexer.mlog").unwrap();
+        let result = run_program(&program).unwrap();
+        assert_eq!(result.value, Value::I32(0));
+        assert_eq!(
+            result.output,
+            "KW:let\nID:msg\nOP:=\nSTR:hi\nPUNCT:;\nKW:let\nID:x\nOP:=\nNUM:42\nOP:+\nNUM:10\nPUNCT:;\nTOTAL:12\n"
+        );
+    }
+
+    #[test]
+    fn stdlib_extended_math_works() {
+        let stdlib = include_str!("../stdlib/core.mlog");
+        let source = format!(
+            r#"{stdlib}
+            fn main() -> i32 {{
+                print(sign_i64(-5));
+                print(sign_i64(0));
+                print(gcd_i64(54, 24));
+                print(lcm_i64(4, 6));
+                print(is_prime(17));
+                print(is_prime(15));
+                print(sum_range(1, 6));
+                print(factorial_i64(6));
+                return 0;
+            }}
+            "#
+        );
+        let result = run_source(&source).unwrap();
+        assert_eq!(result.value, Value::I32(0));
+        assert_eq!(
+            result.output,
+            "-1\n0\n6\n12\ntrue\nfalse\n15\n720\n"
+        );
+    }
+
+    #[test]
+    fn mini_parser_evaluates_expressions() {
+        let program = load_program("examples/mini_parser.mlog").unwrap();
+        let result = run_program(&program).unwrap();
+        assert_eq!(result.value, Value::I32(0));
+        assert_eq!(result.output, "14\n20\n95\n");
+    }
+
+    #[test]
+    fn mini_eval_runs_statements() {
+        let program = load_program("examples/mini_eval.mlog").unwrap();
+        let result = run_program(&program).unwrap();
+        assert_eq!(result.value, Value::I32(0));
+        assert_eq!(
+            result.output,
+            "LET:x=14\nLET:y=30\nVAL:50\n"
+        );
     }
 }

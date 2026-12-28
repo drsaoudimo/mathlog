@@ -1,0 +1,137 @@
+module mini_eval;
+
+use "../stdlib/core.mlog";
+
+// A tiny self-hosted statement & expression evaluator written in Mathlog.
+// Demonstrates lexing + recursive-descent parsing + evaluation in one file.
+
+struct EvalState {
+    src: string,
+    pos: i64,
+    value: i64,
+}
+
+fn skip_ws(state: EvalState) -> EvalState {
+    let n = len(state.src);
+    let mut p = state.pos;
+    while p < n && (char_at(state.src, p) == " " || char_at(state.src, p) == "\t") {
+        p = p + 1;
+    }
+    return EvalState { src: state.src, pos: p, value: state.value };
+}
+
+fn digit_val(ch: string) -> i64 {
+    if ch == "0" { return 0; }
+    if ch == "1" { return 1; }
+    if ch == "2" { return 2; }
+    if ch == "3" { return 3; }
+    if ch == "4" { return 4; }
+    if ch == "5" { return 5; }
+    if ch == "6" { return 6; }
+    if ch == "7" { return 7; }
+    if ch == "8" { return 8; }
+    return 9;
+}
+
+fn read_int(state: EvalState) -> EvalState {
+    let s = skip_ws(state);
+    let n = len(s.src);
+    let mut p = s.pos;
+    let mut acc: i64 = 0;
+    while p < n && str_contains("0123456789", char_at(s.src, p)) {
+        acc = acc * 10 + digit_val(char_at(s.src, p));
+        p = p + 1;
+    }
+    return EvalState { src: s.src, pos: p, value: acc };
+}
+
+fn read_factor(state: EvalState) -> EvalState {
+    let s = skip_ws(state);
+    let n = len(s.src);
+    if s.pos < n && char_at(s.src, s.pos) == "(" {
+        let inner = read_expr(EvalState { src: s.src, pos: s.pos + 1, value: 0 });
+        let after = skip_ws(inner);
+        let next_pos = if after.pos < n && char_at(after.src, after.pos) == ")" {
+            after.pos + 1
+        } else {
+            after.pos
+        };
+        return EvalState { src: after.src, pos: next_pos, value: after.value };
+    }
+    return read_int(s);
+}
+
+fn read_term(state: EvalState) -> EvalState {
+    let mut cur = read_factor(state);
+    let n = len(cur.src);
+    let mut done = false;
+    while !done {
+        cur = skip_ws(cur);
+        if cur.pos < n {
+            let op = char_at(cur.src, cur.pos);
+            if op == "*" || op == "/" {
+                let left = cur.value;
+                let rhs = read_factor(EvalState { src: cur.src, pos: cur.pos + 1, value: 0 });
+                let result = if op == "*" { left * rhs.value } else { left / rhs.value };
+                cur = EvalState { src: rhs.src, pos: rhs.pos, value: result };
+            } else {
+                done = true;
+            }
+        } else {
+            done = true;
+        }
+    }
+    return cur;
+}
+
+fn read_expr(state: EvalState) -> EvalState {
+    let mut cur = read_term(state);
+    let n = len(cur.src);
+    let mut done = false;
+    while !done {
+        cur = skip_ws(cur);
+        if cur.pos < n {
+            let op = char_at(cur.src, cur.pos);
+            if op == "+" || op == "-" {
+                let left = cur.value;
+                let rhs = read_term(EvalState { src: cur.src, pos: cur.pos + 1, value: 0 });
+                let result = if op == "+" { left + rhs.value } else { left - rhs.value };
+                cur = EvalState { src: rhs.src, pos: rhs.pos, value: result };
+            } else {
+                done = true;
+            }
+        } else {
+            done = true;
+        }
+    }
+    return cur;
+}
+
+fn eval_statement(stmt: string) -> i64 {
+    let trimmed = stmt;
+    if starts_with(trimmed, "let ") {
+        let mut i: i64 = 4;
+        let n = len(trimmed);
+        while i < n && char_at(trimmed, i) != "=" {
+            i = i + 1;
+        }
+        let name = str_slice(trimmed, 4, i);
+        let rhs = read_expr(EvalState { src: trimmed, pos: i + 1, value: 0 });
+        print_raw("LET:");
+        print_raw(name);
+        print_raw("=");
+        print(rhs.value);
+        return rhs.value;
+    }
+    let res = read_expr(EvalState { src: trimmed, pos: 0, value: 0 });
+    print_raw("VAL:");
+    print(res.value);
+    return res.value;
+}
+
+fn main() -> i32 {
+    eval_statement("let x=2+3*4;");
+    eval_statement("let y=(10+5)*2;");
+    eval_statement("100 - 25 * 2");
+    return 0;
+}

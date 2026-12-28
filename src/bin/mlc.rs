@@ -1,4 +1,4 @@
-use mathlog::{analyze_program, format_diagnostic, parse, run_source};
+use mathlog::{analyze_program, format_diagnostic, load_program, run_program};
 use std::env;
 use std::fs;
 use std::process::ExitCode;
@@ -27,7 +27,7 @@ fn main() -> ExitCode {
         }
     };
     match args[0].as_str() {
-        "check" => match parse(&source).and_then(|program| analyze_program(&program)) {
+        "check" => match load_program(&args[1]).and_then(|program| analyze_program(&program)) {
             Ok(_) => {
                 println!("ok: {}", args[1]);
                 ExitCode::SUCCESS
@@ -37,7 +37,7 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        "mir" => match parse(&source).and_then(|program| analyze_program(&program)) {
+        "mir" => match load_program(&args[1]).and_then(|program| analyze_program(&program)) {
             Ok(analysis) => {
                 print!("{}", analysis.mir.render());
                 ExitCode::SUCCESS
@@ -47,7 +47,7 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        "run" => match run_source(&source) {
+        "run" => match load_program(&args[1]).and_then(|program| run_program(&program)) {
             Ok(result) => {
                 print!("{}", result.output);
                 ExitCode::SUCCESS

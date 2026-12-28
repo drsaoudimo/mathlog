@@ -21,6 +21,10 @@ pub enum Stmt {
     Function(Function),
     Struct(StructDef),
     Enum(EnumDef),
+    Use {
+        path: String,
+        span: Span,
+    },
     If {
         condition: Expr,
         then_branch: Vec<Stmt>,
@@ -73,6 +77,7 @@ impl Stmt {
             | Self::Continue { span } => *span,
             Self::Struct(definition) => definition.span,
             Self::Enum(definition) => definition.span,
+            Self::Use { span, .. } => *span,
             Self::Expr(expr) => expr.span(),
             Self::Function(function) => function.span,
         }
@@ -242,6 +247,11 @@ pub enum Expr {
         arms: Vec<MatchArm>,
         span: Span,
     },
+    Cast {
+        expr: Box<Expr>,
+        ty: Type,
+        span: Span,
+    },
 }
 
 impl Expr {
@@ -257,7 +267,8 @@ impl Expr {
             | Self::Assign { span, .. }
             | Self::StructLit { span, .. }
             | Self::Field { span, .. }
-            | Self::Match { span, .. } => *span,
+            | Self::Match { span, .. }
+            | Self::Cast { span, .. } => *span,
         }
     }
 }

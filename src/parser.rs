@@ -59,6 +59,9 @@ impl Parser {
         if self.check(&TokenKind::Enum) {
             return self.parse_enum().map(Stmt::Enum);
         }
+        if self.check(&TokenKind::Use) {
+            return self.parse_use();
+        }
         if self.check(&TokenKind::Let) {
             return self.parse_let();
         }
@@ -165,6 +168,25 @@ impl Parser {
             mutable,
             value,
             span,
+        })
+    }
+
+    fn parse_use(&mut self) -> Result<Stmt> {
+        let use_token = self.expect(TokenKind::Use, "'use'")?;
+        let path_token = self.advance();
+        let path = match path_token.kind {
+            TokenKind::String(value) => value,
+            _ => {
+                return Err(MathlogError::at(
+                    "expected string path after 'use'",
+                    path_token.span,
+                ))
+            }
+        };
+        let end = self.expect(TokenKind::Semicolon, "';' after use path")?.span;
+        Ok(Stmt::Use {
+            path,
+            span: use_token.span.merge(end),
         })
     }
 
@@ -474,7 +496,7 @@ impl Parser {
 
     fn parse_factor(&mut self) -> Result<Expr> {
         self.parse_left_associative(
-            Self::parse_unary,
+            Self::parse_cast,
             &[TokenKind::Star, TokenKind::Slash, TokenKind::Percent],
             |op| match op {
                 TokenKind::Star => BinaryOp::Multiply,
@@ -483,6 +505,21 @@ impl Parser {
                 _ => unreachable!(),
             },
         )
+    }
+
+    fn parse_cast(&mut self) -> Result<Expr> {
+        let mut expression = self.parse_unary()?;
+        while matches!(self.peek().kind, TokenKind::As) {
+            self.advance();
+            let ty = self.parse_type()?;
+            let span = expression.span().merge(self.previous().span);
+            expression = Expr::Cast {
+                expr: Box::new(expression),
+                ty,
+                span,
+            };
+        }
+        Ok(expression)
     }
 
     fn parse_left_associative(

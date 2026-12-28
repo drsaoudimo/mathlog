@@ -8,11 +8,18 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let show_c = args.iter().any(|a| a == "--c");
     let input_path = args.iter().skip(1).find(|a| !a.starts_with('-'));
-    let input = match input_path {
-        Some(p) => std::fs::read_to_string(p).unwrap_or_default(),
-        None => "fn main() -> i32 { return 6 * 7; }".into(),
+    let program = match input_path {
+        Some(p) => mathlog::load_program(p),
+        None => mathlog::parse("fn main() -> i32 { return 6 * 7; }"),
     };
-    match compile_to_c_source(&input) {
+    let mir = match program.and_then(|prog| mathlog::analyze_program(&prog)) {
+        Ok(analysis) => analysis.mir.render(),
+        Err(e) => {
+            eprintln!("error: {e}");
+            return;
+        }
+    };
+    match compile_to_c_source(&mir) {
         Ok(c) => {
             if show_c { print!("{c}"); return; }
             match build_and_run_c(&c) {
@@ -69,6 +76,26 @@ pub fn compile_to_c_source(mir: &str) -> Result<String, String> {
              if (!r) return NULL;\n\
              memcpy(r, a, la); memcpy(r + la, b, lb + 1);\n\
              return r;\n\
+         }\n\
+         static char* char_at(const char* s, long long i) {\n\
+             size_t n = strlen(s);\n\
+             if (i < 0 || (size_t)i >= n) { fprintf(stderr, \"string index %lld out of bounds\\n\", i); exit(1); }\n\
+             char* r = (char*)malloc(2);\n\
+             if (!r) return NULL;\n\
+             r[0] = s[i]; r[1] = '\\0';\n\
+             return r;\n\
+         }\n\
+         static char* str_slice(const char* s, long long start, long long end) {\n\
+             size_t n = strlen(s);\n\
+             if (start < 0 || end < start || (size_t)end > n) { fprintf(stderr, \"string slice %lld..%lld out of bounds\\n\", start, end); exit(1); }\n\
+             size_t len = (size_t)(end - start);\n\
+             char* r = (char*)malloc(len + 1);\n\
+             if (!r) return NULL;\n\
+             memcpy(r, s + start, len); r[len] = '\\0';\n\
+             return r;\n\
+         }\n\
+         static bool str_contains(const char* s, const char* needle) {\n\
+             return strstr(s, needle) != NULL;\n\
          }\n\n",
     );
 
@@ -99,7 +126,14 @@ pub fn compile_to_c_source(mir: &str) -> Result<String, String> {
             if let Some(rest) = l.strip_prefix("call ") {
                 if let Some(paren) = rest.find('(') {
                     let callee = rest[..paren].trim();
-                    if callee != "print" && callee != "len" && callee != "pi" && callee != "NEGATE" {
+                    if callee != "print"
+                        && callee != "len"
+                        && callee != "pi"
+                        && callee != "NEGATE"
+                        && callee != "char_at"
+                        && callee != "str_slice"
+                        && callee != "str_contains"
+                    {
                         if !defined.iter().any(|d| d == callee) {
                             if !called.iter().any(|c| c == callee) {
                                 called.push(callee.to_string());
