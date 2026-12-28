@@ -1,8 +1,9 @@
 # ماتلوق — خطة المراحل (Self-hosted / تطبيقات و OS / AI)
 
-الحالة الحالية: مفسّر bootstrap (Rust) — lexer/parser/semantic/type-checker/MIR/مفسّر،
-مع enum/match (استخراج payload) + 39 اختباراً ينجح. غير منفذ بعد: LLVM/native/
-self-hosting/borrow checker/modules/use/FFI/الـAI.
+الحالة الحالية: مفسّر bootstrap (Rust) + قابمان مُختبران (C native عبر gcc و
+JS/Node للويب) فوق نفس MIR، مع اختبارات تساوي خرجاتهم للمفسّر على كل الأمثلة
+(39 + 3 اختبارات قوابم). غير منفذ بعد: LLVM، self-hosting، borrow checker،
+modules/use، FFI، AI، وstruct/enum في MIR (المفسّر فقط).
 
 الهدف: لغة self-hosted تبرمج تطبيقات وأنظمة تشغيل وتشغل نماذج AI — بمراحل،
 كل مرحلة متحققة (build + tests + benchmarks) ومُبلَّغ عنها.
