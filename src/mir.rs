@@ -894,7 +894,7 @@ impl<'a> MirBuilder<'a> {
                 .cloned()
                 .unwrap_or_else(|| ValueType::from(ty.clone()));
             let result = self.fresh_temp(target.clone());
-            self.push(MirInstruction::Convert {
+            self.emit(MirInstruction::Convert {
                 result,
                 target: target.clone(),
                 operand,

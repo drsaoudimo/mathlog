@@ -587,7 +587,7 @@ impl TypeChecker<'_> {
                 let target_type = self.resolve_type(ty, *span)?;
                 ensure_convertible(&source_type, &target_type)
                     .map_err(|error| error.located(*span))?;
-                Ok(target_type)
+                target_type
             }
             Expr::Match { scrutinee, arms, span } => {
                 let scrutinee_type = self.check_expr(scrutinee)?;

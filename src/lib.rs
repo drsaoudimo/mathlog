@@ -63,6 +63,7 @@ fn load_program_inner(path: &Path, visited: &mut HashSet<PathBuf>) -> Result<Pro
     Ok(Program {
         module: program.module,
         statements,
+        span: program.span,
     })
 }
 
