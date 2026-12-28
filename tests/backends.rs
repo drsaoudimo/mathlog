@@ -34,6 +34,10 @@ fn all_examples_match_across_backends() {
             .unwrap_or_else(|e| panic!("{name}: JS backend: {e}"));
         assert_eq!(expected, js, "{name}: JS backend differs");
 
+        let rust = mathlog::mir_backend::build_and_run_rs(&mathlog::mir_backend::emit_rs(&mir))
+            .unwrap_or_else(|e| panic!("{name}: Rust backend: {e}"));
+        assert_eq!(expected, rust, "{name}: Rust backend differs");
+
         checked += 1;
     }
     assert!(checked >= 8, "expected at least 8 examples, found {checked}");

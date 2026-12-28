@@ -1873,6 +1873,7 @@ fn translate_expr(expr: &str, vars: &HashMap<String, String>, b: &dyn Backend) -
 
 pub fn emit(mir: &str, b: &dyn Backend) -> String {
     let funcs = parse_functions(mir);
+    let void_fns: HashSet<String> = funcs.iter().filter(|f| f.void).map(|f| f.name.clone()).collect();
     let mut out = String::new();
     out.push_str(&b.prelude());
     for f in &funcs {
@@ -1997,6 +1998,17 @@ pub fn emit(mir: &str, b: &dyn Backend) -> String {
                             out.push_str(&l);
                             vars.insert(name.clone(), ty.clone());
                             declared.insert(name.clone());
+                            continue;
+                        }
+                    }
+                }
+                // appel d'une fonction void stocké dans un temp : énoncé seul, sans cast
+                if (ty == "unknown" || ty == "void") && expr.starts_with("call ") {
+                    if let Some(paren) = expr.find('(') {
+                        let fname = expr[5..paren].trim();
+                        if void_fns.contains(fname) {
+                            let e = translate_expr(&expr, &vars, b);
+                            out.push_str(&format!("{};\n", e));
                             continue;
                         }
                     }
