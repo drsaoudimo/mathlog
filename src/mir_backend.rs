@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 pub struct Func {
     pub name: String,
     pub ret: String,
+    pub void: bool, // vraie si l'en-tête MIR n'a pas de `-> type` (fonction ne renvoyant rien)
     pub params: Vec<(String, String)>, // (nom, type)
     pub body: String,
 }
@@ -50,12 +51,14 @@ pub fn parse_functions(mir: &str) -> Vec<Func> {
             let (name, inside) = head.split_once('(').unwrap_or((head, ""));
             let end = inside.find(')').unwrap_or(inside.len());
             let params_str = &inside[..end];
-            let ret = inside[end + 1..].trim();
-            let ret = ret.strip_prefix("->").unwrap_or(ret).trim();
+            let ret_part = inside[end + 1..].trim();
+            let void = !ret_part.starts_with("->");
+            let ret = ret_part.strip_prefix("->").unwrap_or(ret_part).trim();
             let ret = if ret.is_empty() { "i32".to_string() } else { ret.to_string() };
             cur = Some(Func {
                 name: name.trim().to_string(),
                 ret,
+                void,
                 params: parse_params(params_str),
                 body: String::new(),
             });
@@ -180,13 +183,50 @@ pub fn parse_array_elems(expr: &str) -> Option<Vec<String>> {
     let bracket = expr.find('[')?;
     let close = expr.rfind(']')?;
     let elems = &expr[bracket + 1..close];
-    Some(
-        elems
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect(),
-    )
+    // découpe sensible aux virgules : à l'intérieur d'une chaîne ou de
+    // références (ex. "a, b") une virgule ne sépare pas les éléments
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut depth = 0i32;
+    let mut chars = elems.chars();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                cur.push(c);
+                if c == '\\' {
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                } else if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                '"' => {
+                    quote = Some('"');
+                    cur.push(c);
+                }
+                '(' | '[' | '{' => {
+                    depth += 1;
+                    cur.push(c);
+                }
+                ')' | ']' | '}' => {
+                    depth -= 1;
+                    cur.push(c);
+                }
+                ',' if depth == 0 => {
+                    out.push(cur.trim().to_string());
+                    cur.clear();
+                }
+                _ => cur.push(c),
+            },
+        }
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur.trim().to_string());
+    }
+    Some(out)
 }
 
 /// Découpe les arguments d'un appel sur les virgules de premier niveau.
@@ -255,7 +295,51 @@ pub trait Backend {
     fn branch(&self, cond: &str, a: &str, b: &str) -> String;
     fn return_stmt(&self, expr: &str) -> String;
     fn decl(&self, ty: &str, name: &str, init: &str) -> String;
-    fn assign(&self, name: &str, expr: &str) -> String;
+    /// Affectation. `ty` = type MIR de la variable (utile aux cibles typées :
+    /// une cible peut devoir cast ou convertir l'expression).
+    fn assign(&self, _ty: &str, name: &str, expr: &str) -> String {
+        format!("  {} = {};\n", name, expr)
+    }
+    /// Appel à une fonction utilisateur : la cible peut ajuster les arguments
+    /// (ex. convertir un littéral de chaîne vers le type paramètre). None = appel direct.
+    fn call_user(&self, _name: &str, _args: &str, _vars: &HashMap<String, String>) -> Option<String> {
+        None
+    }
+    /// Type d'un atome (temporaire, variable, littéral) — utile aux cibles
+    /// typées pour promouvoir les opérations mixtes (entier/flottant). None = inconnu.
+    fn atom_ty(&self, _atom: &str, _vars: &HashMap<String, String>) -> Option<String> {
+        None
+    }
+    /// Opération binaire avec promotion de types. None = émission par défaut.
+    fn binop(
+        &self,
+        _op: &str,
+        _l: &str,
+        _r: &str,
+        _l_ty: Option<&str>,
+        _r_ty: Option<&str>,
+    ) -> Option<String> {
+        None
+    }
+    /// `return <expr>;` dans une fonction de type `ty`.
+    fn return_typed(&self, _ty: &str, expr: &str) -> String {
+        format!("  return {};\n", expr)
+    }
+    /// `return` tenant compte du caractère void de la fonction (Rust : `return;`)
+    /// — défaut : comportement historique de return_typed (C/JS).
+    fn return_in(&self, ty: &str, _void: bool, expr: &str) -> String {
+        self.return_typed(ty, expr)
+    }
+    /// `return;` sans valeur (fonction void). `void` = la fonction ne renvoie rien :
+    /// Rust émet `return;` ; C/JS ignorent (comportement historique).
+    fn return_void(&self, _ret: &str, _void: bool) -> String {
+        String::new()
+    }
+    /// Fin de fonction : fermeture + valeur de retour implicite (utile aux cibles
+    /// dont le corps est une expression / une machine à états). Défaut = fn_close().
+    fn fn_close_typed(&self, _ret: &str, _void: bool) -> String {
+        self.fn_close()
+    }
     fn ident(&self, name: &str) -> String;
     fn atom(&self, atom: &str, vars: &HashMap<String, String>) -> String;
     fn is_str(&self, atom: &str, vars: &HashMap<String, String>) -> bool;
@@ -437,7 +521,7 @@ impl Backend for CBackend {
         }
     }
 
-    fn assign(&self, name: &str, expr: &str) -> String {
+    fn assign(&self, _ty: &str, name: &str, expr: &str) -> String {
         format!("  {} = {};\n", self.ident(name), expr)
     }
 
@@ -684,7 +768,7 @@ impl Backend for JsBackend {
         format!("  var {} = {};\n", self.ident(name), init)
     }
 
-    fn assign(&self, name: &str, expr: &str) -> String {
+    fn assign(&self, _ty: &str, name: &str, expr: &str) -> String {
         format!("  {} = {};\n", self.ident(name), expr)
     }
 
@@ -754,6 +838,934 @@ impl Backend for JsBackend {
 }
 
 // ---------------------------------------------------------------------------
+// Rust / natif (rustc) — binaire unique, Linux et compatible Windows/macOS
+// avec le même toolchain. Aucune dépendance externe.
+// ---------------------------------------------------------------------------
+
+pub struct RsBackend {
+    arm_open: std::cell::Cell<bool>,
+    /// signatures des fonctions utilisateur : nom -> types des paramètres
+    sigs: HashMap<String, Vec<String>>,
+}
+
+impl RsBackend {
+    pub fn new() -> Self {
+        RsBackend {
+            arm_open: std::cell::Cell::new(false),
+            sigs: HashMap::new(),
+        }
+    }
+
+    /// Enregistre les signatures (nom -> paramètres) pour la coercition
+    /// des arguments aux appels (entier <-> flottant, chaîne).
+    pub fn set_sigs(&mut self, mir: &str) {
+        let mut map: HashMap<String, Vec<String>> = HashMap::new();
+        for line in mir.lines() {
+            let t = line.trim();
+            if !t.starts_with("fn ") {
+                continue;
+            }
+            let rest = t[3..].trim();
+            let name = rest.split('(').next().unwrap_or("").trim().to_string();
+            let Some(paren) = rest.find('(') else { continue };
+            let inside = &rest[paren + 1..];
+            let inside = inside.split(')').next().unwrap_or("");
+            let params: Vec<String> = if inside.trim().is_empty() {
+                vec![]
+            } else {
+                inside
+                    .split(',')
+                    .map(|p| {
+                        p.split_once(':')
+                            .map(|(_, ty)| ty.trim().to_string())
+                            .unwrap_or_else(|| "i64".to_string())
+                    })
+                    .collect()
+            };
+            map.insert(name, params);
+        }
+        self.sigs = map;
+    }
+}
+
+fn rs_type(t: &str) -> &'static str {
+    let t = t.trim();
+    if t == "string" || t == "&string" {
+        return "String";
+    }
+    match t {
+        "f32" | "f64" | "float" | "double" | "f" => "f64",
+        "bool" => "bool",
+        _ if t.starts_with("array<") => {
+            let inner = &t[t.find('<').unwrap() + 1..t.rfind('>').unwrap()];
+            if inner.trim() == "string" {
+                "Vec<String>"
+            } else {
+                "Vec<i64>"
+            }
+        }
+        _ => "i64",
+    }
+}
+
+fn rs_is_float(t: &str) -> bool {
+    matches!(t.trim(), "f32" | "f64" | "float" | "double" | "f")
+}
+
+fn rs_is_string(t: &str) -> bool {
+    let t = t.trim();
+    t == "string" || t == "&string" || t.starts_with("array<string")
+}
+
+fn rs_is_bool(t: &str) -> bool {
+    t.trim() == "bool"
+}
+
+fn rs_is_array(t: &str) -> bool {
+    t.trim().starts_with("array<")
+}
+
+const RS_KEYWORDS: &[&str] = &[
+    "as", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern", "false",
+    "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub",
+    "ref", "return", "self", "Self", "static", "struct", "super", "trait", "true", "type",
+    "unsafe", "use", "where", "while", "async", "await", "abstract", "become", "box", "do",
+    "final", "macro", "override", "priv", "typeof", "unsized", "virtual", "yield", "try",
+];
+
+/// Identifiant Rust : préfixe `t` pour les noms numériques (temps MIR %0) et
+/// `r` pour les mots-clés.
+fn rs_ident(name: &str) -> String {
+    if name.chars().all(|c| c.is_ascii_digit()) {
+        return format!("t{name}");
+    }
+    if RS_KEYWORDS.contains(&name) {
+        return format!("r{name}");
+    }
+    name.to_string()
+}
+
+/// Type d'une expression MIR non annotée (inférence locale).
+fn infer_type(expr: &str, types: &HashMap<String, String>) -> String {
+    let e = expr.trim();
+    if let Some(rest) = e.strip_prefix("convert ") {
+        if let Some(pos) = rest.find(" to ") {
+            return rest[pos + 4..].trim().to_string();
+        }
+    }
+    if let Some(inner) = e.strip_prefix("NEGATE(") {
+        if let Some(inner) = inner.strip_suffix(')') {
+            return infer_type(inner, types);
+        }
+    }
+    // atome : préfixe de temporaire/variable (%0, $x) ou littéral/nom
+    let (prefix, rest) = if let Some(r) = e.trim().strip_prefix('%') {
+        ("%", r.trim())
+    } else if let Some(r) = e.trim().strip_prefix('$') {
+        ("$", r.trim())
+    } else {
+        ("", e.trim())
+    };
+    if !prefix.is_empty() && !rest.chars().any(|c| "+-*/%<>=!( )".contains(c)) {
+        if let Some(t) = types.get(rest) {
+            return t.clone();
+        }
+        return if rest.contains('.') { "f64".to_string() } else { "i64".to_string() };
+    }
+    let is_atom = !e.chars().any(|c| "+-*/<>=!( )".contains(c));
+    if is_atom {
+        let key = e.trim_start_matches('%').trim_start_matches('$').trim();
+        if key == "pi" {
+            return "f64".to_string();
+        }
+        if let Some(t) = types.get(key) {
+            return t.clone();
+        }
+        return if e.contains('.') { "f64".to_string() } else { "i64".to_string() };
+    }
+    if let Some(idx) = e.strip_prefix("index ") {
+        let parts: Vec<&str> = idx.splitn(2, ',').collect();
+        if parts.len() == 2 {
+            let arr = parts[0].trim();
+            let key = arr.trim_start_matches('%').trim_start_matches('$').trim();
+            if let Some(t) = types.get(key) {
+                if let Some(inner) = t.trim().strip_prefix("array<") {
+                    if let Some(close) = inner.rfind('>') {
+                        return inner[..close].trim().to_string();
+                    }
+                }
+            }
+        }
+        return "i64".to_string();
+    }
+    if let Some(call) = e.strip_prefix("call ") {
+        let fname = call.split('(').next().unwrap_or("").trim();
+        return match fname {
+            "len" => "i64".to_string(),
+            "format_hm" => "string".to_string(),
+            "pi" => "f64".to_string(),
+            _ => "i64".to_string(),
+        };
+    }
+    for op in [
+        "LESS_EQUAL", "GREATER_EQUAL", "NOTEQUAL", "EQUAL", "LESS", "GREATER",
+    ] {
+        if let Some(i) = find_op(e, op) {
+            let before = e[..i].chars().next_back().unwrap_or(' ');
+            let after = e[i + op.len()..].chars().next();
+            let ok_b = !(before.is_alphanumeric() || before == '_');
+            let ok_a = after.map(|c| !(c.is_alphanumeric() || c == '_')).unwrap_or(true);
+            if ok_b && ok_a {
+                return "bool".to_string();
+            }
+        }
+    }
+    for (op, _) in OPS {
+        if let Some(i) = find_op(e, op) {
+            let l = infer_type(e[..i].trim(), types);
+            let r = infer_type(e[i + op.len()..].trim(), types);
+            if rs_is_float(&l) || rs_is_float(&r) {
+                return "f64".to_string();
+            }
+            if l == "bool" || r == "bool" {
+                return "bool".to_string();
+            }
+            return "i64".to_string();
+        }
+    }
+    if e.contains('.') {
+        return "f64".to_string();
+    }
+    "i64".to_string()
+}
+
+/// Collecte nom -> type (dans l'ordre d'apparition) et les variables mutables,
+/// y compris les affectations sans annotation (`%1 = convert 0 to i64;`).
+fn rs_collect(f: &Func) -> (Vec<(String, String)>, HashSet<String>) {
+    let mut order: Vec<String> = Vec::new();
+    let mut types: HashMap<String, String> = HashMap::new();
+    let mut mutable: HashSet<String> = HashSet::new();
+    for (n, t) in &f.params {
+        if !types.contains_key(n) {
+            order.push(n.clone());
+        }
+        types.insert(n.clone(), t.clone());
+    }
+    for raw in f.body.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (lhs, expr, _typed, is_let) = if let Some(rest) = line.strip_prefix("let ") {
+            let r = rest.trim_start_matches("mut ").trim();
+            let (lhs, expr) = r.split_once('=').unwrap_or((r, "0"));
+            (lhs, expr, true, true)
+        } else if let Some(rest) = line.strip_prefix('$') {
+            let rest = rest.trim_end_matches(';').trim();
+            let (lhs, expr) = rest.split_once('=').unwrap_or((rest, "0"));
+            (lhs, expr, false, false)
+        } else if let Some(rest) = line.strip_prefix('%') {
+            let rest = rest.trim_end_matches(';').trim();
+            let (lhs, expr) = rest.split_once('=').unwrap_or((rest, "0"));
+            (lhs, expr, false, false)
+        } else {
+            continue;
+        };
+        let raw = lhs.trim();
+        let (n, t, typed) = if let Some((n, t)) = raw.split_once(':') {
+            (
+                n.trim().trim_start_matches('$').to_string(),
+                t.trim().to_string(),
+                true,
+            )
+        } else {
+            (
+                raw.trim_start_matches('$').to_string(),
+                infer_type(expr.trim(), &types),
+                false,
+            )
+        };
+        if !types.contains_key(&n) {
+            order.push(n.clone());
+            types.insert(n.clone(), t);
+        } else if typed {
+            // redéclaration typée : le type explicite fait foi
+            types.insert(n.clone(), t);
+        }
+        if (!typed && !is_let) || (is_let && line.trim_start().starts_with("let mut")) {
+            mutable.insert(n);
+        }
+    }
+    let list: Vec<(String, String)> = order
+        .into_iter()
+        .map(|n| (n.clone(), types.remove(&n).unwrap_or_else(|| "i64".to_string())))
+        .collect();
+    (list, mutable)
+}
+
+impl Backend for RsBackend {
+    fn name(&self) -> &'static str {
+        "rust"
+    }
+
+    fn prelude(&self) -> String {
+        r#"fn ml_into_string<T: AsRef<str>>(x: &T) -> String {
+    x.as_ref().to_string()
+}
+fn ml_concat<A: AsRef<str>, B: AsRef<str>>(l: A, r: B) -> String {
+    format!("{}{}", l.as_ref(), r.as_ref())
+}
+fn ml_print_str<S: AsRef<str>>(s: &S) {
+    println!("{}", s.as_ref());
+}
+fn ml_print_bool(b: bool) {
+    println!("{}", b);
+}
+fn ml_print_i64(v: i64) {
+    println!("{}", v);
+}
+fn ml_print_f64(v: f64) {
+    // affiche comme l'interpréteur (Display Rust, pas de notation scientifique)
+    println!("{}", v);
+}
+trait MLLen {
+    fn ml_len(&self) -> i64;
+}
+impl MLLen for str {
+    fn ml_len(&self) -> i64 {
+        self.chars().count() as i64
+    }
+}
+impl MLLen for String {
+    fn ml_len(&self) -> i64 {
+        self.chars().count() as i64
+    }
+}
+impl<T> MLLen for Vec<T> {
+    fn ml_len(&self) -> i64 {
+        self.len() as i64
+    }
+}
+impl<T: MLLen + ?Sized> MLLen for &T {
+    fn ml_len(&self) -> i64 {
+        (**self).ml_len()
+    }
+}
+fn ml_len_arg<T: MLLen + ?Sized>(x: &T) -> i64 {
+    x.ml_len()
+}
+fn format_hm(minutes: f64) -> String {
+    let mut m = minutes.floor() as i64 % 1440;
+    if m < 0 {
+        m += 1440;
+    }
+    format!("{:02}:{:02}", m / 60, m % 60)
+}
+// builtins mathématiques (le backend C s'appuie sur math.h, JS sur Math.*)
+fn cos<T: Into<f64>>(x: T) -> f64 {
+    f64::cos(x.into())
+}
+fn sin<T: Into<f64>>(x: T) -> f64 {
+    f64::sin(x.into())
+}
+fn tan<T: Into<f64>>(x: T) -> f64 {
+    f64::tan(x.into())
+}
+fn acos<T: Into<f64>>(x: T) -> f64 {
+    f64::acos(x.into())
+}
+fn asin<T: Into<f64>>(x: T) -> f64 {
+    f64::asin(x.into())
+}
+fn atan<T: Into<f64>>(x: T) -> f64 {
+    f64::atan(x.into())
+}
+fn atan2<T: Into<f64>, U: Into<f64>>(y: T, x: U) -> f64 {
+    f64::atan2(y.into(), x.into())
+}
+fn sqrt<T: Into<f64>>(x: T) -> f64 {
+    f64::sqrt(x.into())
+}
+fn pow<T: Into<f64>, U: Into<f64>>(a: T, b: U) -> f64 {
+    f64::powf(a.into(), b.into())
+}
+fn floor<T: Into<f64>>(x: T) -> f64 {
+    f64::floor(x.into())
+}
+fn ceil<T: Into<f64>>(x: T) -> f64 {
+    f64::ceil(x.into())
+}
+fn round<T: Into<f64>>(x: T) -> f64 {
+    f64::round(x.into())
+}
+fn abs<T: Into<f64>>(x: T) -> f64 {
+    f64::abs(x.into())
+}
+fn exp<T: Into<f64>>(x: T) -> f64 {
+    f64::exp(x.into())
+}
+fn log<T: Into<f64>>(x: T) -> f64 {
+    f64::ln(x.into())
+}
+fn log2<T: Into<f64>>(x: T) -> f64 {
+    f64::log2(x.into())
+}
+fn log10<T: Into<f64>>(x: T) -> f64 {
+    f64::log10(x.into())
+}
+fn fmod<T: Into<f64>, U: Into<f64>>(a: T, b: U) -> f64 {
+    a.into() % b.into()
+}
+fn min<T: Into<f64>, U: Into<f64>>(a: T, b: U) -> f64 {
+    a.into().min(b.into())
+}
+fn max<T: Into<f64>, U: Into<f64>>(a: T, b: U) -> f64 {
+    a.into().max(b.into())
+}
+"#
+        .to_string()
+    }
+
+    fn predeclares(&self) -> bool {
+        true
+    }
+
+    fn ident(&self, name: &str) -> String {
+        rs_ident(name)
+    }
+
+    fn fn_head(&self, f: &Func) -> String {
+        let name = if f.name == "main" { "mathlog_main".to_string() } else { f.name.clone() };
+        let params: Vec<String> = f
+            .params
+            .iter()
+            .map(|(n, t)| format!("{}: {}", rs_ident(n), rs_type(t)))
+            .collect();
+        let ret = if f.void { "()" } else { rs_type(&f.ret) };
+        format!("fn {}({}) -> {} {{\n", name, params.join(", "), ret)
+    }
+
+    fn fn_open(&self, f: &Func, _body: &str) -> String {
+        let (list, _mutable) = rs_collect(f);
+        let params: HashSet<&str> = f.params.iter().map(|(n, _)| n.as_str()).collect();
+        let mut s = String::new();
+        let state = f.body.contains("jump ") || f.body.contains("branch ");
+        s.push_str(&format!("  {}block: i64 = 0;\n", if state { "let mut " } else { "let " }));
+        for (n, t) in &list {
+            if params.contains(n.as_str()) {
+                continue; // déjà déclaré par les paramètres
+            }
+            let ty = rs_type(t);
+            let init = match ty {
+                "String" => "String::new()",
+                "bool" => "false",
+                _ if ty.starts_with("Vec<") => "Vec::new()",
+                "f64" => "0.0",
+                _ => "0",
+            };
+            // tout est mutable : les déclarations MIR sont émises en affectation
+            s.push_str(&format!("  let mut {}: {} = {};\n", rs_ident(n), ty, init));
+        }
+        // pas de goto en Rust : machine à états (comme le backend JS)
+        self.arm_open.set(false);
+        s.push_str("  loop {\n");
+        s
+    }
+
+    fn fn_close(&self) -> String {
+        let mut s = String::new();
+        if self.arm_open.get() {
+            s.push_str("    }\n");
+        }
+        s.push_str("    break;\n  }\n  0\n}\n");
+        s
+    }
+
+    fn label(&self, block: &str) -> String {
+        let n = block.strip_prefix("block").unwrap_or(block);
+        let mut s = String::new();
+        if self.arm_open.get() {
+            s.push_str("    }\n"); // ferme le bras précédent
+        }
+        self.arm_open.set(true);
+        s.push_str(&format!("    if block == {} {{\n", n));
+        s
+    }
+
+    fn jump(&self, block: &str) -> String {
+        let n = block.strip_prefix("block").unwrap_or(block);
+        format!("      block = {}; continue;\n", n)
+    }
+
+    fn branch(&self, cond: &str, a: &str, b: &str) -> String {
+        let an = a.strip_prefix("block").unwrap_or(a);
+        let bn = b.strip_prefix("block").unwrap_or(b);
+        format!(
+            "      if {} {{\n        block = {};\n      }} else {{\n        block = {};\n      }}\n      continue;\n",
+            cond, an, bn
+        )
+    }
+
+    fn return_stmt(&self, expr: &str) -> String {
+        format!("      return {};\n", expr)
+    }
+
+    fn return_typed(&self, ty: &str, expr: &str) -> String {
+        if rs_is_string(ty) {
+            format!("      return ml_into_string(&{});\n", expr)
+        } else {
+            format!("      return {};\n", expr)
+        }
+    }
+
+    fn return_void(&self, _ret: &str, void: bool) -> String {
+        if void {
+            // fonction void : `return;` nu (le MIR peut émettre `return 0;` de secours)
+            "      return;\n".to_string()
+        } else if rs_is_bool(_ret) {
+            "      return false;\n".to_string()
+        } else if rs_is_string(_ret) {
+            "      return String::new();\n".to_string()
+        } else if rs_is_array(_ret) {
+            "      return Vec::new();\n".to_string()
+        } else if rs_is_float(_ret) {
+            "      return 0.0;\n".to_string()
+        } else {
+            "      return 0;\n".to_string()
+        }
+    }
+
+    fn return_in(&self, ty: &str, void: bool, expr: &str) -> String {
+        if void {
+            // fonction void : une valeur de retour MIR est ignorée
+            "      return;\n".to_string()
+        } else {
+            self.return_typed(ty, expr)
+        }
+    }
+
+    fn fn_close_typed(&self, ret: &str, void: bool) -> String {
+        let mut s = String::new();
+        if self.arm_open.get() {
+            s.push_str("    }\n");
+        }
+        s.push_str("    break;\n  }\n");
+        if void {
+            s.push_str("}\n");
+            return s;
+        }
+        let tail = if rs_is_bool(ret) {
+            "false"
+        } else if rs_is_string(ret) {
+            "String::new()"
+        } else if rs_is_array(ret) {
+            "Vec::new()"
+        } else if rs_is_float(ret) {
+            "0.0"
+        } else {
+            "0"
+        };
+        s.push_str(&format!("  {}\n}}\n", tail));
+        s
+    }
+
+    fn decl(&self, ty: &str, name: &str, init: &str) -> String {
+        // tout est prédéclaré dans fn_open : `decl` devient une affectation
+        let n = self.ident(name);
+        let t = ty.trim();
+        if rs_is_string(t) {
+            format!("  {} = ml_into_string(&{});\n", n, init)
+        } else if rs_is_array(t) || rs_is_bool(t) {
+            format!("  {} = {};\n", n, init)
+        } else if rs_is_float(t) {
+            format!("  {} = ({}) as f64;\n", n, init)
+        } else {
+            format!("  {} = ({}) as i64;\n", n, init)
+        }
+    }
+
+    fn assign(&self, ty: &str, name: &str, expr: &str) -> String {
+        let n = self.ident(name);
+        let t = ty.trim();
+        if rs_is_string(t) {
+            format!("  {} = ml_into_string(&{});\n", n, expr)
+        } else if rs_is_array(t) || rs_is_bool(t) {
+            format!("  {} = {};\n", n, expr)
+        } else if rs_is_float(t) {
+            format!("  {} = ({}) as f64;\n", n, expr)
+        } else {
+            format!("  {} = ({}) as i64;\n", n, expr)
+        }
+    }
+
+    fn atom(&self, atom: &str, _vars: &HashMap<String, String>) -> String {
+        let atom = atom.trim();
+        if let Some(num) = atom.strip_prefix('%') {
+            return self.ident(num.trim());
+        }
+        if let Some(var) = atom.strip_prefix('$') {
+            return self.ident(var.trim());
+        }
+        atom.to_string()
+    }
+
+    fn is_str(&self, atom: &str, vars: &HashMap<String, String>) -> bool {
+        let a = atom.trim();
+        if a.starts_with('"') && a.ends_with('"') {
+            return true;
+        }
+        let key = a.trim_start_matches('%').trim_start_matches('$').trim();
+        vars.get(key).map(|t| rs_is_string(t)).unwrap_or(false)
+    }
+
+    fn concat(&self, l: &str, r: &str) -> String {
+        format!("ml_concat(&{}, &{})", l, r)
+    }
+
+    fn call(&self, name: &str, args: &str, vars: &HashMap<String, String>) -> Option<String> {
+        match name {
+            "len" => Some(format!("ml_len_arg(&{})", args.trim())),
+            "pi" => Some("std::f64::consts::PI".to_string()),
+            "format_hm" => Some(format!("format_hm({})", args.trim())),
+            _ => self.call_user(name, args, vars),
+        }
+    }
+
+    fn call_user(
+        &self,
+        name: &str,
+        args: &str,
+        vars: &HashMap<String, String>,
+    ) -> Option<String> {
+        // les arguments de chaîne (littéraux ou variables string) doivent être
+        // convertis en String : les paramètres Rust sont typés String
+        let parts = split_args(args);
+        let params = self.sigs.get(name).cloned().unwrap_or_default();
+        let mut out: Vec<String> = Vec::new();
+        for (i, a) in parts.iter().enumerate() {
+            let a = a.trim();
+            let key = a.trim_start_matches('%').trim_start_matches('$').trim();
+            let a_ty = if a.starts_with('"') && a.ends_with('"') {
+                "string".to_string()
+            } else {
+                vars.get(key).cloned().unwrap_or_else(|| {
+                    if a.contains('.') {
+                        "f64".to_string()
+                    } else {
+                        "i64".to_string()
+                    }
+                })
+            };
+            let is_str = a_ty == "string" || (a.starts_with('"') && a.ends_with('"'));
+            // coercition vers le type du paramètre (entier <-> flottant)
+            if let Some(p) = params.get(i) {
+                if rs_is_float(p) && !rs_is_float(&a_ty) && !is_str {
+                    out.push(format!("({}) as f64", a));
+                    continue;
+                }
+                if !rs_is_float(p) && rs_is_float(&a_ty) && !is_str {
+                    out.push(format!("({}) as i64", a));
+                    continue;
+                }
+            }
+            if is_str {
+                out.push(format!("ml_into_string(&{})", a));
+            } else {
+                out.push(a.to_string());
+            }
+        }
+        Some(format!("{}({})", name, out.join(", ")))
+    }
+
+    fn index(&self, arr: &str, idx: &str, ty: &str) -> String {
+        if rs_is_string(ty) {
+            // tableau de chaînes : clone pour éviter une sortie de valeur
+            format!("{}.clone()", format!("{}[{1} as usize]", arr, idx))
+        } else {
+            format!("{}[{1} as usize]", arr, idx)
+        }
+    }
+
+    fn convert(&self, expr: &str, to: &str, _vars: &HashMap<String, String>) -> String {
+        match to.trim() {
+            "bool" => format!("!!({})", expr),
+            "f32" | "f64" | "float" | "double" | "f" => format!("({}) as f64", expr),
+            _ => format!("({}) as i64", expr),
+        }
+    }
+
+    fn negate(&self, x: &str) -> String {
+        format!("-{}", x)
+    }
+
+    fn array_literal(&self, ty: &str, name: &str, elems: &[String]) -> Option<String> {
+        let n = self.ident(name);
+        if rs_is_string(ty) {
+            let els: Vec<String> = elems
+                .iter()
+                .map(|e| {
+                    let e = e.trim();
+                    if e.starts_with('"') && e.ends_with('"') {
+                        format!("{}.to_string()", e)
+                    } else {
+                        e.to_string()
+                    }
+                })
+                .collect();
+            Some(format!("  {} = vec![{}];\n", n, els.join(", ")))
+        } else {
+            Some(format!("  {} = vec![{}];\n", n, elems.join(", ")))
+        }
+    }
+
+    fn copy_array(&self, _ty: &str, name: &str, src: &str) -> Option<String> {
+        Some(format!("  {} = {}.clone();\n", self.ident(name), self.ident(src)))
+    }
+
+    fn atom_ty(&self, atom: &str, vars: &HashMap<String, String>) -> Option<String> {
+        let a = atom.trim();
+        if a.starts_with('%') || a.starts_with('$') {
+            let key = a.trim_start_matches('%').trim_start_matches('$').trim();
+            return vars.get(key).cloned();
+        }
+        if a == "pi" {
+            return Some("f64".to_string());
+        }
+        if a == "true" || a == "false" {
+            return Some("bool".to_string());
+        }
+        if a.contains('.') {
+            return Some("f64".to_string());
+        }
+        Some("i64".to_string())
+    }
+
+    fn binop(
+        &self,
+        op: &str,
+        l: &str,
+        r: &str,
+        l_ty: Option<&str>,
+        r_ty: Option<&str>,
+    ) -> Option<String> {
+        let lf = l_ty.map(rs_is_float).unwrap_or(false);
+        let rf = r_ty.map(rs_is_float).unwrap_or(false);
+        let lb = l_ty.map(rs_is_bool).unwrap_or(false);
+        let rb = r_ty.map(rs_is_bool).unwrap_or(false);
+        if lb || rb {
+            return None; // booléens : opérateurs par défaut (==, !=)
+        }
+        let ls = l_ty.map(rs_is_string).unwrap_or(false);
+        let rs = r_ty.map(rs_is_string).unwrap_or(false);
+        if ls || rs {
+            return None; // concaténation gérée ailleurs
+        }
+        let sym = match op {
+            "ADD" | "PLUS" => "+",
+            "SUBTRACT" | "MINUS" => "-",
+            "MULTIPLY" => "*",
+            "DIVIDE" => "/",
+            "REMAINDER" => "%",
+            "NOTEQUAL" => "!=",
+            "EQUAL" => "==",
+            "LESS" => "<",
+            "LESSEQUAL" => "<=",
+            "GREATER" => ">",
+            "GREATEREQUAL" => ">=",
+            "NOT" => "!=",
+            _ => return None,
+        };
+        if op == "DIVIDE" && !lf && !rf {
+            return Some(format!("{} / {}", l, r)); // division entière
+        }
+        if op == "REMAINDER" && !lf && !rf {
+            return Some(format!("{} % {}", l, r));
+        }
+        if lf || rf {
+            if std::env::var_os("ML_DEBUG_BINOP").is_some() {
+                eprintln!("BINOP {} {} {} | lty={:?} rty={:?}", op, l, r, l_ty, r_ty);
+            }
+            return Some(format!("({} as f64) {} ({} as f64)", l, sym, r));
+        }
+        None
+    }
+
+    fn print_stmt(&self, arg: &str, vars: &HashMap<String, String>) -> String {
+        let a = translate_expr(arg, vars, self);
+        let key = arg.trim().trim_start_matches('%').trim_start_matches('$').trim();
+        let ty = vars.get(key).cloned().unwrap_or_default();
+        if self.is_str(arg, vars) || rs_is_string(&ty) {
+            format!("  ml_print_str(&{});\n", a)
+        } else if rs_is_bool(&ty) {
+            format!("  ml_print_bool({});\n", a)
+        } else if rs_is_float(&ty) {
+            format!("  ml_print_f64({});\n", a)
+        } else {
+            format!("  ml_print_i64({});\n", a)
+        }
+    }
+}
+
+/// Découpe une ligne de déclaration/affectation MIR en (mot-clé, lhs, expr, typé).
+fn parse_decl(t: &str) -> Option<(&str, &str, &str, bool)> {
+    let (kw, rest) = if let Some(r) = t.strip_prefix("let ") {
+        if let Some(r2) = r.strip_prefix("mut ") {
+            ("let mut ", r2)
+        } else {
+            ("let ", r)
+        }
+    } else if t.starts_with('$') || t.starts_with('%') {
+        ("", t)
+    } else {
+        return None;
+    };
+    let eq = rest.find('=')?;
+    let lhs = rest[..eq].trim();
+    let expr = rest[eq + 1..].trim().trim_end_matches(';').trim();
+    let has_type = lhs.contains(':');
+    Some((kw, lhs, expr, has_type))
+}
+
+/// Anote les affectations sans type (`%1 = convert 0 to i64;`) en déclarations
+/// typées. Deux passes : on collecte d'abord TOUS les types typés (par fonction,
+/// y compris les déclarations postérieures) pour que l'inférence ne dépende
+/// pas de l'ordre du texte.
+fn annotate_untyped(mir: &str) -> String {
+    let lines: Vec<&str> = mir.lines().collect();
+    // passe 1 : une carte des types par fonction (params + déclarations typées)
+    let mut func_maps: Vec<HashMap<String, String>> = Vec::new();
+    {
+        let mut current: HashMap<String, String> = HashMap::new();
+        let mut in_fn = false;
+        for line in &lines {
+            let t = line.trim();
+            if let Some(rest) = t.strip_prefix("fn ") {
+                if in_fn {
+                    func_maps.push(current);
+                }
+                current = HashMap::new();
+                in_fn = true;
+                if let Some(paren) = rest.find('(') {
+                    let inside = &rest[paren + 1..];
+                    let end = inside.find(')').unwrap_or(inside.len());
+                    for p in split_args(&inside[..end]) {
+                        let p = p.trim();
+                        if let Some((n, ty)) = p.split_once(':') {
+                            current.insert(
+                                n.trim().trim_start_matches('$').to_string(),
+                                ty.trim().to_string(),
+                            );
+                        }
+                    }
+                }
+                continue;
+            }
+            if in_fn {
+                if let Some((_kw, lhs, _expr, has_type)) = parse_decl(t) {
+                    if has_type {
+                        if let Some((n, ty)) = lhs.split_once(':') {
+                            current.insert(
+                                n.trim().trim_start_matches('$').trim_start_matches('%').to_string(),
+                                ty.trim().to_string(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if in_fn {
+            func_maps.push(current);
+        }
+    }
+    if std::env::var_os("ML_DEBUG_ANNOTATE").is_some() {
+        eprintln!("FUNC MAPS: {func_maps:?}");
+    }
+    // passe 2 : annotation
+    let mut types: HashMap<String, String> = HashMap::new();
+    let mut out: Vec<String> = Vec::new();
+    let mut fn_idx = 0usize;
+    for line in &lines {
+        let t = line.trim();
+        if t.starts_with("fn ") {
+            types = func_maps.get(fn_idx).cloned().unwrap_or_default();
+            fn_idx += 1;
+            out.push(line.to_string());
+            continue;
+        }
+        let Some((kw, lhs, expr, has_type)) = parse_decl(t) else {
+            out.push(line.to_string());
+            continue;
+        };
+        let indent = &line[..line.len() - line.trim_start().len()];
+        if has_type {
+            out.push(line.to_string());
+            continue;
+        }
+        let name = lhs.trim_start_matches('$').trim_start_matches('%').to_string();
+        let inferred = infer_type(expr, &types);
+        // on conserve un type déclaré connu si l'inférence ne voit pas l'atome
+        let ty = match types.get(&name) {
+            Some(existing) => {
+                let bare = !expr.chars().any(|c| "+-*/%<>=!( )".contains(c));
+                if bare && inferred == "i64" && existing != "i64" {
+                    existing.clone()
+                } else {
+                    inferred.clone()
+                }
+            }
+            None => inferred.clone(),
+        };
+        types.insert(name, ty.clone());
+        out.push(format!("{}{}{}: {} = {};", indent, kw, lhs, ty, expr));
+    }
+    let mut res = out.join("\n");
+    if mir.ends_with('\n') {
+        res.push('\n');
+    }
+    res
+}
+
+/// Code Rust complet (avec l'entrée `fn main()` qui appelle l'entrée MIR).
+pub fn emit_rs(mir: &str) -> String {
+    let annotated = annotate_untyped(mir);
+    if std::env::var_os("ML_DEBUG_ANNOTATE").is_some() {
+        eprintln!("=== ANNOTATED MIR ===\n{annotated}");
+    }
+    let mut backend = RsBackend::new();
+    backend.set_sigs(&annotated);
+    let mut s = emit(&annotated, &backend);
+    if !s.contains("fn main() {") {
+        s.push_str("\nfn main() {\n    let code = mathlog_main();\n    if code != 0 { std::process::exit(code as i32); }\n}\n");
+    }
+    s
+}
+
+pub fn build_and_run_rs(rs_source: &str) -> Result<String, String> {
+    let dir = std::env::temp_dir();
+    let rs_path = dir.join("ml_native_test.rs");
+    let bin_path = dir.join("ml_native_test_bin");
+    std::fs::write(&rs_path, rs_source).map_err(|e| e.to_string())?;
+    let status = std::process::Command::new("rustc")
+        .arg("-O")
+        .arg(&rs_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .status()
+        .map_err(|e| format!("rustc failed: {e}"))?;
+    if !status.success() {
+        return Err("rustc compile failed".into());
+    }
+    let out = std::process::Command::new(&bin_path)
+        .output()
+        .map_err(|e| e.to_string())?;
+    Ok(format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    ))
+}
+
+// ---------------------------------------------------------------------------
 // Expressions (partagées, délèguées au backend)
 // ---------------------------------------------------------------------------
 
@@ -769,7 +1781,7 @@ fn translate_atom(atom: &str, vars: &HashMap<String, String>, b: &dyn Backend) -
         return b.ident(key);
     }
     if let Some(var) = atom.strip_prefix('$') {
-        return var.trim().to_string();
+        return b.ident(var.trim());
     }
     atom.to_string()
 }
@@ -807,6 +1819,9 @@ fn translate_expr(expr: &str, vars: &HashMap<String, String>, b: &dyn Backend) -
             if let Some(r) = b.call(fname, &args_t, vars) {
                 return r;
             }
+            if let Some(r) = b.call_user(fname, &args_t, vars) {
+                return r;
+            }
             return format!("{}({})", fname, args_t);
         }
     }
@@ -835,6 +1850,11 @@ fn translate_expr(expr: &str, vars: &HashMap<String, String>, b: &dyn Backend) -
             let r = translate_atom(r_atom, vars, b);
             if op == "ADD" && b.is_str(l_atom, vars) && b.is_str(r_atom, vars) {
                 return b.concat(&l, &r);
+            }
+            let l_ty = b.atom_ty(l_atom, vars);
+            let r_ty = b.atom_ty(r_atom, vars);
+            if let Some(s) = b.binop(op, &l, &r, l_ty.as_deref(), r_ty.as_deref()) {
+                return s;
             }
             let _ = c;
             return if op == "ADD" {
@@ -880,7 +1900,7 @@ pub fn emit(mir: &str, b: &dyn Backend) -> String {
                 for (n, ty, v) in items {
                     let e = translate_expr(v, &vars, b);
                     if b.predeclares() || declared.contains(n) {
-                        out.push_str(&b.assign(n, &e));
+                        out.push_str(&b.assign(ty, n, &e));
                     } else {
                         // le temp du phi n'a pas encore été déclaré (ex. `false`)
                         out.push_str(&b.decl(ty, n, &e));
@@ -908,16 +1928,31 @@ pub fn emit(mir: &str, b: &dyn Backend) -> String {
                 }
                 if let Some(r) = line.strip_prefix("return ") {
                     let e = translate_expr(r.trim_end_matches(';').trim(), &vars, b);
-                    out.push_str(&b.return_stmt(&e));
+                    out.push_str(&b.return_in(&f.ret, f.void, &e));
+                    continue;
+                }
+                if line == "return;" {
+                    out.push_str(&b.return_void(&f.ret, f.void));
                     continue;
                 }
                 if let Some(rest) = line.strip_prefix('$') {
                     // $x = expr;  (énoncé d'affectation)
+                    // forme annotée par le backend Rust : $x: i64 = expr;
                     let rest = rest.trim_end_matches(';').trim();
                     let (lhs, expr) = rest.split_once('=').unwrap_or((rest, "0"));
-                    let name = lhs.trim().trim_start_matches('$').to_string();
+                    let lhs = lhs.trim();
+                    let (name, ty) = if let Some((n, t)) = lhs.split_once(':') {
+                        (
+                            n.trim().trim_start_matches('$').to_string(),
+                            t.trim().to_string(),
+                        )
+                    } else {
+                        let raw = lhs.trim_start_matches('$');
+                        let ty = vars.get(raw).cloned().unwrap_or_else(|| "i64".to_string());
+                        (raw.to_string(), ty)
+                    };
                     let e = translate_expr(expr.trim(), &vars, b);
-                    out.push_str(&b.assign(&name, &e));
+                    out.push_str(&b.assign(&ty, &name, &e));
                     continue;
                 }
                 let (name, ty, expr, is_mut) = match parse_mir_assign(line) {
@@ -968,7 +2003,7 @@ pub fn emit(mir: &str, b: &dyn Backend) -> String {
                 }
                 if declared.contains(&name) && (mutable.contains(&name) || is_mut) {
                     let e = translate_expr(&expr, &vars, b);
-                    out.push_str(&b.assign(&name, &e));
+                    out.push_str(&b.assign(&ty, &name, &e));
                 } else {
                     let e = translate_expr(&expr, &vars, b);
                     out.push_str(&b.decl(&ty, &name, &e));
@@ -980,7 +2015,7 @@ pub fn emit(mir: &str, b: &dyn Backend) -> String {
                 }
             }
         }
-        out.push_str(&b.fn_close());
+        out.push_str(&b.fn_close_typed(&f.ret, f.void));
     }
     out
 }
@@ -1054,7 +2089,8 @@ pub fn run_source_target(source: &str, target: &str) -> Result<String, String> {
     let mir = crate::mir_of_source(source).map_err(|e| crate::format_diagnostic(source, &e))?;
     match target {
         "js" => build_and_run_js(&emit_js(&mir)),
+        "rust" => build_and_run_rs(&emit_rs(&mir)),
         "c" | "native" => build_and_run_c(&emit_c(&mir)),
-        other => Err(format!("cible inconnue: {other} (attendu: c ou js)")),
+        other => Err(format!("cible inconnue: {other} (attendu: c, js ou rust)")),
     }
 }
