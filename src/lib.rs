@@ -4,6 +4,7 @@ pub mod error;
 pub mod interpreter;
 pub mod lexer;
 pub mod mir;
+pub mod mir_backend;
 pub mod parser;
 pub mod semantic;
 pub mod span;
@@ -109,6 +110,13 @@ pub fn run_program(program: &Program) -> Result<RunResult> {
         value,
         output: interpreter.take_output(),
     })
+}
+
+/// Render the MIR of a source file (front end only, no execution).
+pub fn mir_of_source(source: &str) -> Result<String> {
+    let program = parse(source)?;
+    let analysis = analyze_program(&program)?;
+    Ok(analysis.mir.render())
 }
 
 /// Evaluate one REPL input while preserving definitions in `interpreter`.
