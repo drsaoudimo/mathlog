@@ -98,7 +98,10 @@ fn parse_expr(state: ParseState) -> ParseState {
             if op == "+" || op == "-" {
                 let left = cur.value;
                 let rhs = parse_term(ParseState { src: cur.src, pos: cur.pos + 1, value: 0 });
-                let result = if op == "+" { left + rhs.value } else { left - rhs.value };
+                let mut result = left - rhs.value;
+                if op == "+" {
+                    result = left + rhs.value;
+                }
                 cur = ParseState { src: rhs.src, pos: rhs.pos, value: result };
             } else {
                 done = true;
