@@ -309,6 +309,7 @@ impl<'a> Lexer<'a> {
         let name = &self.source[start..self.pos];
         match name {
             "module" => TokenKind::Module,
+            "use" => TokenKind::Use,
             "fn" => TokenKind::Fn,
             "let" => TokenKind::Let,
             "mut" => TokenKind::Mut,

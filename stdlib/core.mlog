@@ -105,7 +105,7 @@ fn is_prime(n: i64) -> bool {
     }
     let mut d: i64 = 2;
     while d * d <= n {
-        if (n % d) == 0 {
+        if n % d == 0 {
             return false;
         }
         d = d + 1;
