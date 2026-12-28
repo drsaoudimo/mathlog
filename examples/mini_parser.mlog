@@ -54,11 +54,10 @@ fn parse_factor(state: ParseState) -> ParseState {
     if s.pos < n && char_at(s.src, s.pos) == "(" {
         let inner = parse_expr(ParseState { src: s.src, pos: s.pos + 1, value: 0 });
         let after = skip_spaces(inner);
-        let next_pos = if after.pos < n && char_at(after.src, after.pos) == ")" {
-            after.pos + 1
-        } else {
-            after.pos
-        };
+        let mut next_pos = after.pos;
+        if after.pos < n && char_at(after.src, after.pos) == ")" {
+            next_pos = after.pos + 1;
+        }
         return ParseState { src: after.src, pos: next_pos, value: after.value };
     }
     return parse_number(s);
