@@ -1109,7 +1109,8 @@ impl Backend for RsBackend {
     }
 
     fn prelude(&self) -> String {
-        r#"fn ml_into_string<T: AsRef<str>>(x: &T) -> String {
+        r#"#![allow(unused_variables, unused_assignments, dead_code, unused_mut)]
+fn ml_into_string<T: AsRef<str>>(x: &T) -> String {
     x.as_ref().to_string()
 }
 fn ml_concat<A: AsRef<str>, B: AsRef<str>>(l: A, r: B) -> String {
@@ -1740,10 +1741,19 @@ pub fn emit_rs(mir: &str) -> String {
     s
 }
 
+/// nom de fichier temporaire unique (évite les courses entre tests parallèles)
+fn unique_tag() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{}_{}", std::process::id(), n)
+}
+
 pub fn build_and_run_rs(rs_source: &str) -> Result<String, String> {
     let dir = std::env::temp_dir();
-    let rs_path = dir.join("ml_native_test.rs");
-    let bin_path = dir.join("ml_native_test_bin");
+    let tag = unique_tag();
+    let rs_path = dir.join(format!("ml_native_test_{tag}.rs"));
+    let bin_path = dir.join(format!("ml_native_test_bin_{tag}"));
     std::fs::write(&rs_path, rs_source).map_err(|e| e.to_string())?;
     let status = std::process::Command::new("rustc")
         .arg("-O")
@@ -2052,8 +2062,9 @@ pub fn emit_js(mir: &str) -> String {
 
 pub fn build_and_run_c(c_source: &str) -> Result<String, String> {
     let dir = std::env::temp_dir();
-    let c_path = dir.join("ml_native_test.c");
-    let bin_path = dir.join("ml_native_test");
+    let tag = unique_tag();
+    let c_path = dir.join(format!("ml_native_test_{tag}.c"));
+    let bin_path = dir.join(format!("ml_native_test_{tag}"));
     std::fs::write(&c_path, c_source).map_err(|e| e.to_string())?;
     let status = std::process::Command::new("gcc")
         .arg(&c_path)
@@ -2077,7 +2088,8 @@ pub fn build_and_run_c(c_source: &str) -> Result<String, String> {
 
 pub fn build_and_run_js(js_source: &str) -> Result<String, String> {
     let dir = std::env::temp_dir();
-    let js_path = dir.join("ml_native_test.js");
+    let tag = unique_tag();
+    let js_path = dir.join(format!("ml_native_test_{tag}.js"));
     std::fs::write(&js_path, js_source).map_err(|e| e.to_string())?;
     let out = std::process::Command::new("node")
         .arg(&js_path)
