@@ -157,7 +157,17 @@ fn parse_mir_assign(line: &str) -> Option<(String, String, String, bool)> {
         let lhs = lhs.trim();
         let (name, ty) = match lhs.split_once(':') {
             Some((n, t)) => (n.trim().to_string(), t.trim().to_string()),
-            None => (lhs.to_string(), "f64".to_string()),
+            // Pas d'annotation : un `convert X to T` produit bien un T
+            // (sinon le temps serait typé f64 à tort et les cibles typées
+            // C#/Rust émettraient une conversion f64 -> i64 inutile/erreur).
+            None => {
+                let ty = expr
+                    .trim()
+                    .strip_prefix("convert ")
+                    .and_then(|r| r.split(" to ").nth(1))
+                    .map(|s| s.trim().to_string());
+                (lhs.to_string(), ty.unwrap_or_else(|| "f64".to_string()))
+            }
         };
         return Some((name, ty, expr.trim().to_string(), false));
     }
@@ -174,7 +184,12 @@ fn parse_mir_assign(line: &str) -> Option<(String, String, String, bool)> {
             ),
             None => (
                 lhs.trim().trim_start_matches('$').to_string(),
-                "f64".to_string(),
+                // même règle que pour les temps : `convert X to T` -> T
+                expr.trim()
+                    .strip_prefix("convert ")
+                    .and_then(|r| r.split(" to ").nth(1))
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_else(|| "f64".to_string()),
             ),
         };
         return Some((name, ty, expr.trim().to_string(), is_mut));
@@ -508,6 +523,12 @@ pub trait Backend {
     }
     fn print_stmt(&self, arg: &str, vars: &HashMap<String, String>) -> String;
 
+    /// `print_raw(x)` : affiche sans newline. None = cible non supportée
+    /// (le backend peut le traiter comme un appel ordinaire).
+    fn print_raw_stmt(&self, _arg: &str, _vars: &HashMap<String, String>) -> Option<String> {
+        None
+    }
+
     /// Déclarations des types utilisateurs (struct/enum) pour cette cible.
     fn type_decls(&self, _defs: &[TypeDef]) -> String {
         String::new()
@@ -522,6 +543,10 @@ pub trait Backend {
     }
     /// Énoncé `target.field = value;` (chaîne complète, indentation incluse).
     fn field_assign_stmt(&self, _target: &str, _field: &str, _value: &str) -> Option<String> {
+        None
+    }
+    /// Énoncé `arr[idx] = value;` (affectation d'élément de tableau).
+    fn index_assign_stmt(&self, _arr: &str, _idx: &str, _val: &str) -> Option<String> {
         None
     }
     /// Construction `Enum.Variant(payload...)` -> expression de valeur.
@@ -570,7 +595,11 @@ fn c_type(t: &str) -> String {
 }
 
 fn c_ret(t: &str) -> String {
-    match t.trim() {
+    let t = t.trim();
+    if let Some(inner) = t.strip_prefix("struct ").or_else(|| t.strip_prefix("enum ")) {
+        return inner.trim().to_string();
+    }
+    match t {
         "f64" | "f32" => "double".to_string(),
         "bool" => "_Bool".to_string(),
         "string" => "const char*".to_string(),
@@ -619,7 +648,7 @@ fn find_op(expr: &str, op: &str) -> Option<usize> {
 
 /// Opérateurs MIR, du plus long au plus court (NOTEQUAL ne doit pas être
 /// coupé en NOT + EQUAL).
-const OPS: [(&str, &str); 14] = [
+const OPS: &[(&str, &str)] = &[
     ("MULTIPLY", "*"),
     ("DIVIDE", "/"),
     ("REMAINDER", "%"),
@@ -631,7 +660,6 @@ const OPS: [(&str, &str); 14] = [
     ("GREATER", ">"),
     ("NOTEQUAL", "!="),
     ("EQUAL", "=="),
-    ("NOT", "!="),
     ("MINUS", "-"),
     ("PLUS", "+"),
 ];
@@ -797,6 +825,7 @@ impl Backend for CBackend {
             "floor" | "ceil" | "round" => {
                 Some(format!("ml_to_i64({}({}), \"{}\")", name, args.trim(), name))
             }
+            "abs" => Some(format!("fabs({})", args.trim())),
             _ => None,
         }
     }
@@ -903,6 +932,10 @@ impl Backend for CBackend {
         let empty: HashMap<String, String> = HashMap::new();
         let t = self.atom(target, &empty);
         Some(format!("  {}.{} = {};\n", t, field, value))
+    }
+
+    fn index_assign_stmt(&self, arr: &str, idx: &str, val: &str) -> Option<String> {
+        Some(format!("  {}[{}] = {};\n", arr, idx, val))
     }
 
     fn enum_construct(
@@ -1258,6 +1291,10 @@ impl Backend for JsBackend {
         let empty: HashMap<String, String> = HashMap::new();
         let t = self.atom(target, &empty);
         Some(format!("  {}.{} = {};\n", t, field, value))
+    }
+
+    fn index_assign_stmt(&self, arr: &str, idx: &str, val: &str) -> Option<String> {
+        Some(format!("  {}[{}] = {};\n", arr, idx, val))
     }
 
     fn enum_construct(
@@ -2260,6 +2297,10 @@ fn max<T: Into<f64>, U: Into<f64>>(a: T, b: U) -> f64 {
         Some(format!("  {}.{} = {};\n", t, field, value))
     }
 
+    fn index_assign_stmt(&self, arr: &str, idx: &str, val: &str) -> Option<String> {
+        Some(format!("  {}[{}] = {};\n", arr, idx, val))
+    }
+
     fn enum_construct(
         &self,
         defs: &[TypeDef],
@@ -2659,6 +2700,13 @@ fn translate_expr(expr: &str, vars: &HashMap<String, String>, b: &dyn Backend) -
             return b.negate(&translate_expr(inner, vars, b));
         }
     }
+    // NOT(x) / PLUS(x) — unaire (MIR peut écrire NOT($f) / PLUS($x))
+    if let Some(inner) = e.strip_prefix("NOT(").and_then(|s| s.strip_suffix(')')) {
+        return format!("!({})", translate_expr(inner, vars, b));
+    }
+    if let Some(inner) = e.strip_prefix("PLUS(").and_then(|s| s.strip_suffix(')')) {
+        return translate_expr(inner, vars, b);
+    }
     // convert X to T
     if let Some(rest) = e.strip_prefix("convert ") {
         if let Some(pos) = rest.find(" to ") {
@@ -2807,8 +2855,11 @@ pub fn emit(mir: &str, b: &dyn Backend) -> String {
                     let body = rest.trim_end_matches(';');
                     if let Some((target, value)) = body.split_once(" = ") {
                         if let Some((target, field)) = target.split_once(" . ") {
+                            // la valeur est une expression MIR : la traduire
+                            // (sinon `$name`/`%t` fuiraient dans le code)
+                            let value = translate_expr(value.trim(), &vars, b);
                             if let Some(code) =
-                                b.field_assign_stmt(target.trim(), field.trim(), value.trim())
+                                b.field_assign_stmt(target.trim(), field.trim(), &value)
                             {
                                 out.push_str(&code);
                                 continue;
@@ -2862,6 +2913,21 @@ pub fn emit(mir: &str, b: &dyn Backend) -> String {
                     out.push_str(&b.assign(&ty, &name, &e));
                     continue;
                 }
+                if let Some(rest) = line.strip_prefix("index ") {
+                    let body = rest.trim_end_matches(';');
+                    if let Some((lhs, val)) = body.split_once(" = ") {
+                        if let Some((arr, idx_part)) = lhs.split_once('[') {
+                            let idx = idx_part.trim_end_matches(']');
+                            let a = translate_expr(arr.trim(), &vars, b);
+                            let i = translate_expr(idx.trim(), &vars, b);
+                            let v = translate_expr(val.trim(), &vars, b);
+                            if let Some(code) = b.index_assign_stmt(&a, &i, &v) {
+                                out.push_str(&code);
+                                continue;
+                            }
+                        }
+                    }
+                }
                 let (name, ty, expr, is_mut) = match parse_mir_assign(line) {
                     Some(x) => x,
                     None => continue,
@@ -2914,6 +2980,13 @@ pub fn emit(mir: &str, b: &dyn Backend) -> String {
                             declared.insert(name.clone());
                             vars.insert(name.clone(), ty.clone());
                         }
+                        continue;
+                    }
+                }
+                if let Some(rest) = expr.strip_prefix("call print_raw(") {
+                    let arg = rest.trim_end_matches(')').trim();
+                    if let Some(code) = b.print_raw_stmt(arg, &vars) {
+                        out.push_str(&code);
                         continue;
                     }
                 }
@@ -3057,7 +3130,8 @@ pub fn run_js_mir(mir: &str) -> Result<String, String> {
     build_and_run_js(&emit_js(mir))
 }
 
-/// Compile+exécute une source Mathlog via une cible ("c" = C/gcc, "js" = Node).
+/// Compile+exécute une source Mathlog via une cible ("c" = C/gcc, "js" = Node,
+/// "rust" = rustc, "csharp" = .NET).
 /// C'est le point d'entrée partagé pour `mlc build --target`.
 pub fn run_source_target(source: &str, target: &str) -> Result<String, String> {
     let mir = crate::mir_of_source(source).map_err(|e| crate::format_diagnostic(source, &e))?;
@@ -3065,9 +3139,718 @@ pub fn run_source_target(source: &str, target: &str) -> Result<String, String> {
         "js" => build_and_run_js(&emit_js(&mir)),
         "rust" => build_and_run_rs(&emit_rs(&mir)),
         "c" | "native" => build_and_run_c(&emit_c(&mir)),
-        other => Err(format!("cible inconnue: {other} (attendu: c, js ou rust)")),
+        "csharp" | "cs" => build_and_run_csharp(&emit_csharp(&mir)),
+        other => Err(format!(
+            "cible inconnue: {other} (attendu: c, js, rust ou csharp)"
+        )),
     }
 }
+
+// ---------------------------------------------------------------------------
+// C# / .NET — applications Windows / Linux / macOS (et Android plus tard via
+// .NET MAUI). Cible réellement compilée (dotnet build + exécution), avec les
+// mêmes sémantiques que C/JS pour le MIR : division/modulo tronquants,
+// concaténation de chaînes, entiers i64, flottants f64, tableaux, structs,
+// enums (tag + champs vN_), phis.
+// ---------------------------------------------------------------------------
+
+const CS_KEYWORDS: &[&str] = &[
+    "abstract", "as", "base", "bool", "break", "byte", "case", "catch", "char", "checked", "class",
+    "const", "continue", "decimal", "default", "delegate", "do", "double", "else", "enum", "event",
+    "explicit", "extern", "false", "finally", "fixed", "float", "for", "foreach", "goto", "if",
+    "implicit", "in", "int", "interface", "internal", "is", "long", "namespace", "new", "null",
+    "object", "operator", "out", "override", "params", "private", "protected", "public", "readonly",
+    "ref", "return", "sbyte", "sealed", "short", "sizeof", "stackalloc", "static", "string",
+    "struct", "switch", "this", "throw", "true", "try", "typeof", "uint", "ulong", "unchecked",
+    "unsafe", "ushort", "using", "virtual", "void", "volatile", "while", "add", "and", "alias",
+    "async", "await", "by", "descending", "dynamic", "equals", "from", "get", "global", "group",
+    "init", "into", "join", "let", "managed", "nameof", "nint", "not", "null", "on", "or",
+    "orderby", "partial", "record", "remove", "required", "scoped", "select", "set", "unmanaged",
+    "value", "var", "when", "where", "with", "yield", "file",
+];
+
+/// Type MIR -> type C# (i64/int -> long, f64 -> double, string -> string,
+/// array<T> -> T[], struct/enum -> nom de classe).
+fn cs_type(t: &str) -> String {
+    let t = t.trim();
+    if let Some(inner) = t.strip_prefix("array<") {
+        let close = inner.find('>').unwrap_or(inner.len());
+        return format!("{}[]", cs_type(&inner[..close]));
+    }
+    let bare = bare_type(t);
+    match bare {
+        "string" | "&string" => "string".to_string(),
+        "bool" => "bool".to_string(),
+        "void" => "void".to_string(),
+        "unknown" | "nil" => "double".to_string(),
+        "f32" | "f64" | "float" | "double" | "f" => "double".to_string(),
+        "i8" | "i16" | "i32" | "i64" | "usize" | "isize" | "u8" | "u16" | "u32" | "u64" | "i"
+        | "u" => "long".to_string(),
+        "" => "long".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Nom d'identifiant C# : les noms numériques de temporaries sont préfixés,
+/// les mots-clés sont échappés avec '@' (le nom reste reconnaissable dans le
+/// code généré et l'accès aux champs utilise le même ident).
+fn cs_ident(name: &str) -> String {
+    let n = name.trim().trim_start_matches('%').trim_start_matches('$');
+    if n.chars().all(|c| c.is_ascii_digit()) {
+        return format!("t{n}");
+    }
+    if CS_KEYWORDS.contains(&n) {
+        return format!("@{n}");
+    }
+    n.to_string()
+}
+
+/// Litérateur de chaîne MIR (style C, avec les quotes entourantes) ->
+/// litérateur C# équivalent, en reconstruisant le contenu pour que les
+/// échappements (\n, \xHH, \uXXXX, octal...) soient valides des deux côtés.
+fn cs_string_literal(raw: &str) -> String {
+    let inner = &raw[1..raw.len().saturating_sub(1)];
+    let mut out = String::from("\"");
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some('n') => out.push_str("\\n"),
+                Some('t') => out.push_str("\\t"),
+                Some('r') => out.push_str("\\r"),
+                Some('0') => out.push_str("\\0"),
+                Some('"') => out.push_str("\\\""),
+                Some('\\') => out.push_str("\\\\"),
+                Some('x') => {
+                    let mut h = String::new();
+                    for _ in 0..2 {
+                        if let Some(d) = chars.next() {
+                            h.push(d);
+                        }
+                    }
+                    out.push_str("\\x");
+                    out.push_str(&h);
+                }
+                Some('u') => {
+                    let mut h = String::new();
+                    for _ in 0..4 {
+                        if let Some(d) = chars.next() {
+                            h.push(d);
+                        }
+                    }
+                    out.push_str("\\u");
+                    out.push_str(&h);
+                }
+                Some('U') => {
+                    let mut h = String::new();
+                    for _ in 0..8 {
+                        if let Some(d) = chars.next() {
+                            h.push(d);
+                        }
+                    }
+                    out.push_str("\\U");
+                    out.push_str(&h);
+                }
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            },
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn cs_prelude() -> String {
+    r#"using System;
+using System.Globalization;
+
+namespace Mathlog.Generated
+{
+    static class Program
+    {
+        static void Print(double v)
+        {
+            if (double.IsNaN(v)) { Console.WriteLine("NaN"); return; }
+            if (double.IsPositiveInfinity(v)) { Console.WriteLine("inf"); return; }
+            if (double.IsNegativeInfinity(v)) { Console.WriteLine("-inf"); return; }
+            if (v == Math.Floor(v) && Math.Abs(v) < 1e15)
+                Console.WriteLine(((long)v).ToString(CultureInfo.InvariantCulture));
+            else
+                Console.WriteLine(v.ToString("R", CultureInfo.InvariantCulture));
+        }
+
+        static long ToI64(double r, string fn)
+        {
+            if (!(r >= -9223372036854775808.0 && r < 9223372036854775808.0))
+            {
+                Console.Error.WriteLine($"error: '{fn}' result does not fit in i64");
+                Environment.Exit(1);
+            }
+            return (long)r;
+        }
+
+        static string FormatHm(double minutes)
+        {
+            long m = ToI64(Math.Floor(minutes), "format_hm") % 1440;
+            if (m < 0) m += 1440;
+            long h = m / 60, mi = m % 60;
+            return h.ToString("00", CultureInfo.InvariantCulture) + ":" + mi.ToString("00", CultureInfo.InvariantCulture);
+        }
+
+        static long Length<T>(T v) => v is string s ? s.Length : v is Array a ? a.Length : 0;
+
+        static string CharAt(string s, long i) => i < 0 || i >= s.Length ? "" : s.Substring((int)i, 1);
+
+        static string StrSlice(string s, long a, long b)
+        {
+            long n = s.Length;
+            if (a < 0) a = 0;
+            if (b > n) b = n;
+            if (b <= a) return "";
+            return s.Substring((int)a, (int)(b - a));
+        }
+
+        static bool StrContains(string h, string n) => h.Contains(n);
+
+        static void CopyArray<T>(T[] dst, T[] src)
+        {
+            int n = Math.Min(dst.Length, src.Length);
+            for (int i = 0; i < n; i++) dst[i] = src[i];
+        }
+
+        static double Dom(double v, string fn)
+        {
+            if (double.IsNaN(v))
+            {
+                Console.Error.WriteLine($"error: '{fn}' is undefined (domain error)");
+                Environment.Exit(1);
+            }
+            return v;
+        }
+
+        static double Sqrt(double x) => Dom(Math.Sqrt(x), "sqrt");
+        static double ASin(double x) => Dom(Math.Asin(x), "asin");
+        static double ACos(double x) => Dom(Math.Acos(x), "acos");
+        static double Sin(double x) => Math.Sin(x);
+        static double Cos(double x) => Math.Cos(x);
+        static double Tan(double x) => Math.Tan(x);
+        static double Atan(double x) => Math.Atan(x);
+        static double Atan2(double y, double x) => Math.Atan2(y, x);
+        static double Pow(double a, double b) => Math.Pow(a, b);
+        static double Log(double x) => Math.Log(x);
+        static double Log2(double x) => Math.Log2(x);
+        static double Log10(double x) => Math.Log10(x);
+        static double Exp(double x) => Math.Exp(x);
+        static double FMod(double a, double b) { double q = Math.Truncate(a / b); return a - q * b; }
+        static double Min(double a, double b) => Math.Min(a, b);
+        static double Max(double a, double b) => Math.Max(a, b);
+        static double Abs(double x) => Math.Abs(x);
+        static long AbsI(long x) => x < 0 ? -x : x;
+        static long MinI(long a, long b) => a < b ? a : b;
+        static long MaxI(long a, long b) => a > b ? a : b;
+        static long FloorI(double x, string fn) => ToI64(Math.Floor(x), fn);
+        static long CeilI(double x, string fn) => ToI64(Math.Ceiling(x), fn);
+        static long RoundI(double x, string fn) => ToI64(Math.Round(x, MidpointRounding.AwayFromZero), fn);
+"#
+    .to_string()
+}
+
+pub struct CSharpBackend;
+
+impl Backend for CSharpBackend {
+    fn name(&self) -> &'static str {
+        "csharp"
+    }
+
+    fn prelude(&self) -> String {
+        cs_prelude()
+    }
+
+    fn assign(&self, _ty: &str, name: &str, expr: &str) -> String {
+        format!("  {} = {};\n", cs_ident(name), expr)
+    }
+
+    fn decl(&self, ty: &str, name: &str, init: &str) -> String {
+        format!("  {} {} = {};\n", cs_type(ty), cs_ident(name), init)
+    }
+
+    fn return_stmt(&self, expr: &str) -> String {
+        format!("  return {expr};\n")
+    }
+
+    fn fn_head(&self, f: &Func) -> String {
+        let ret = if f.void { "void".to_string() } else { cs_type(&f.ret) };
+        let params: Vec<String> = f
+            .params
+            .iter()
+            .map(|(n, t)| format!("{} {}", cs_type(t), cs_ident(n)))
+            .collect();
+        format!("static {ret} {}({})\n{{\n", cs_ident(&f.name), params.join(", "))
+    }
+
+    fn fn_open(&self, _f: &Func, _body: &str) -> String {
+        String::new()
+    }
+
+    fn fn_close(&self) -> String {
+        String::new()
+    }
+
+    fn fn_close_typed(&self, _ret: &str, _void: bool) -> String {
+        "    }\n\n".to_string()
+    }
+
+    fn label(&self, block: &str) -> String {
+        format!("{block}:\n")
+    }
+
+    fn jump(&self, block: &str) -> String {
+        format!("  goto {block};\n")
+    }
+
+    fn branch(&self, cond: &str, a: &str, b: &str) -> String {
+        format!("  if ({cond}) goto {a}; else goto {b};\n")
+    }
+
+    fn return_in(&self, ty: &str, void: bool, expr: &str) -> String {
+        if void || ty.trim() == "void" {
+            "  return;\n".to_string()
+        } else {
+            format!("  return {expr};\n")
+        }
+    }
+
+    fn return_void(&self, ret: &str, void: bool) -> String {
+        if void || ret.trim() == "void" {
+            "  return;\n".to_string()
+        } else {
+            // retour implicite d'une fonction non void (MIR `return;`) : le C
+            // retombe sur `return 0;` ; en C# on utilise default (0/false/"")
+            // pour rester cohérent avec la sémantique du C.
+            "  return default;\n".to_string()
+        }
+    }
+
+    fn ident(&self, name: &str) -> String {
+        cs_ident(name)
+    }
+
+    fn atom(&self, atom: &str, vars: &HashMap<String, String>) -> String {
+        let atom = atom.trim();
+        if let Some(num) = atom.strip_prefix('%') {
+            let key = num.trim();
+            if let Some(t) = vars.get(key) {
+                if is_string_type(t) {
+                    return cs_ident(key);
+                }
+            }
+            return cs_ident(key);
+        }
+        if let Some(var) = atom.strip_prefix('$') {
+            return cs_ident(var.trim());
+        }
+        match atom {
+            "inf" => return "double.PositiveInfinity".to_string(),
+            "-inf" => return "double.NegativeInfinity".to_string(),
+            "NaN" => return "double.NaN".to_string(),
+            _ => {}
+        }
+        if atom.len() >= 2 && atom.starts_with('"') && atom.ends_with('"') {
+            return cs_string_literal(atom);
+        }
+        atom.to_string()
+    }
+
+    fn is_str(&self, atom: &str, vars: &HashMap<String, String>) -> bool {
+        let a = atom.trim();
+        if a.starts_with('"') && a.ends_with('"') && a.len() >= 2 {
+            return true;
+        }
+        let key = a.trim_start_matches('%').trim_start_matches('$').trim();
+        vars.get(key).map(|t| is_string_type(t)).unwrap_or(false)
+    }
+
+    fn concat(&self, l: &str, r: &str) -> String {
+        format!("{l} + {r}")
+    }
+
+    fn call(&self, name: &str, args: &str, vars: &HashMap<String, String>) -> Option<String> {
+        let a = args.trim();
+        let first = a.split(',').next().unwrap_or(a).trim();
+        let first_ty = self.atom_ty(first, vars).unwrap_or_default();
+        let is_int = matches!(
+            first_ty.as_str(),
+            "i64" | "i32" | "i" | "u64" | "u32" | "usize" | "i8" | "i16" | "u8" | "u16"
+        );
+        match name {
+            "pi" => Some("Math.PI".to_string()),
+            "len" => Some(format!("Length({a})")),
+            "format_hm" => Some(format!("FormatHm({a})")),
+            "char_at" => Some(format!("CharAt({a})")),
+            "str_slice" => Some(format!("StrSlice({a})")),
+            "str_contains" => Some(format!("StrContains({a})")),
+            "sqrt" => Some(format!("Sqrt({a})")),
+            "asin" => Some(format!("ASin({a})")),
+            "acos" => Some(format!("ACos({a})")),
+            "floor" => Some(format!("FloorI({a}, \"floor\")")),
+            "ceil" => Some(format!("CeilI({a}, \"ceil\")")),
+            "round" => Some(format!("RoundI({a}, \"round\")")),
+            "sin" => Some(format!("Sin({a})")),
+            "cos" => Some(format!("Cos({a})")),
+            "tan" => Some(format!("Tan({a})")),
+            "atan" => Some(format!("Atan({a})")),
+            "atan2" => Some(format!("Atan2({a})")),
+            "pow" => Some(format!("Pow({a})")),
+            "log" => Some(format!("Log({a})")),
+            "log2" => Some(format!("Log2({a})")),
+            "log10" => Some(format!("Log10({a})")),
+            "exp" => Some(format!("Exp({a})")),
+            "fmod" => Some(format!("FMod({a})")),
+            "min" => Some(format!(
+                "{}({})",
+                if is_int { "MinI" } else { "Min" },
+                a
+            )),
+            "max" => Some(format!(
+                "{}({})",
+                if is_int { "MaxI" } else { "Max" },
+                a
+            )),
+            "abs" => Some(format!("{}({})", if is_int { "AbsI" } else { "Abs" }, a)),
+            _ => None,
+        }
+    }
+
+    fn index(&self, arr: &str, idx: &str, ty: &str) -> String {
+        if ty.trim() == "string" {
+            return format!("CharAt({arr}, {idx})");
+        }
+        format!("({arr})[{idx}]")
+    }
+
+    fn convert(&self, expr: &str, to: &str, _vars: &HashMap<String, String>) -> String {
+        match cs_type(to).as_str() {
+            "double" => format!("(double)({expr})"),
+            "long" => {
+                if expr.trim().starts_with('"') {
+                    format!("long.Parse({expr}, CultureInfo.InvariantCulture)")
+                } else {
+                    format!("(long)({expr})")
+                }
+            }
+            "bool" => format!("({expr}) != 0"),
+            "string" => format!("Convert.ToString({expr}, CultureInfo.InvariantCulture)"),
+            other => format!("({other})({expr})"),
+        }
+    }
+
+    fn negate(&self, x: &str) -> String {
+        format!("-({x})")
+    }
+
+    fn array_literal(&self, ty: &str, name: &str, elems: &[String]) -> Option<String> {
+        let elem = cs_type(ty);
+        let elem = elem.strip_suffix("[]").unwrap_or(&elem).to_string();
+        Some(format!(
+            "  {elem}[] {} = new {elem}[] {{ {} }};\n",
+            cs_ident(name),
+            elems.join(", ")
+        ))
+    }
+
+    fn copy_array(&self, _ty: &str, name: &str, src: &str) -> Option<String> {
+        Some(format!("  CopyArray({name}, {src});\n"))
+    }
+
+    fn print_stmt(&self, arg: &str, vars: &HashMap<String, String>) -> String {
+        let a = translate_expr(arg, vars, self);
+        if self.is_str(arg, vars) {
+            format!("  Console.WriteLine({a});\n")
+        } else if is_bool_type(arg, vars) {
+            format!("  Console.WriteLine({a} ? \"true\" : \"false\");\n")
+        } else {
+            format!("  Print({a});\n")
+        }
+    }
+
+    fn print_raw_stmt(&self, arg: &str, vars: &HashMap<String, String>) -> Option<String> {
+        let a = translate_expr(arg, vars, self);
+        Some(format!("  Console.Write({a});\n"))
+    }
+
+    fn type_decls(&self, defs: &[TypeDef]) -> String {
+        let mut out = String::new();
+        for def in defs {
+            if !def.is_enum {
+                let fields: Vec<String> = def
+                    .fields
+                    .iter()
+                    .map(|(n, t)| format!("    public {} {};\n", cs_type(t), cs_ident(n)))
+                    .collect();
+                out.push_str(&format!(
+                    "    public class {} {{\n{}{}}}\n\n",
+                    def.name,
+                    fields.concat(),
+                    if fields.is_empty() { "    }" } else { "" }
+                ));
+            } else {
+                let mut members: Vec<String> = vec!["    public int tag;".to_string()];
+                for (vi, (_variant, payload)) in def.variants.iter().enumerate() {
+                    for (pi, p) in payload.iter().enumerate() {
+                        members.push(format!(
+                            "    public {} v{}_{};\n",
+                            cs_type(p),
+                            vi,
+                            pi
+                        ));
+                    }
+                }
+                if members.len() == 1 {
+                    members.push("    public long v0_;\n".to_string());
+                }
+                out.push_str(&format!(
+                    "    public class {} {{\n{}}}  \n\n",
+                    def.name,
+                    members.concat()
+                ));
+            }
+        }
+        out
+    }
+
+    fn struct_lit(&self, type_name: &str, fields: &[(String, String)]) -> Option<String> {
+        let inits: Vec<String> = fields
+            .iter()
+            .map(|(f, v)| format!("{} = {v}", cs_ident(f)))
+            .collect();
+        Some(format!("new {type_name} {{ {} }}", inits.join(", ")))
+    }
+
+    fn field_access(&self, target: &str, field: &str) -> Option<String> {
+        Some(format!("{target}.{}", cs_ident(field)))
+    }
+
+    fn field_assign_stmt(&self, target: &str, field: &str, value: &str) -> Option<String> {
+        // Le MIR passe la cible brute (`$p` ou `%t`); il faut la traduire
+        // comme un atome (sinon le `$` fuite dans le code généré).
+        let t = self.atom(target, &HashMap::new());
+        Some(format!("  {t}.{} = {value};\n", cs_ident(field)))
+    }
+
+    fn enum_construct(
+        &self,
+        defs: &[TypeDef],
+        enum_name: &str,
+        variant: &str,
+        payload: &[String],
+        ty: &str,
+    ) -> Option<String> {
+        let def = defs.iter().find(|d| d.name == enum_name && d.is_enum)?;
+        let vi = def.variants.iter().position(|(v, _)| v == variant)?;
+        let mut init = format!("tag = {vi}");
+        for (pi, value) in payload.iter().enumerate() {
+            init.push_str(&format!(", v{}_{} = {value}", vi, pi));
+        }
+        let _ = ty;
+        Some(format!("new {} {{ {init} }}", bare_type(ty)))
+    }
+
+    fn enum_test(&self, defs: &[TypeDef], line: &str) -> Option<String> {
+        let line = line.trim().trim_end_matches(';');
+        let rest = line.strip_prefix("test ")?;
+        let (lhs, rhs) = rest.split_once(" = enum_match(")?;
+        let result = lhs.trim();
+        let close = rhs.rfind(") -> [")?;
+        let args = &rhs[..close];
+        let temps: Vec<String> = rhs[close + 6..]
+            .trim_end_matches(']')
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let (scrutinee, rest2) = args.split_once(", ")?;
+        let (enum_name, variant) = rest2.rsplit_once('.')?;
+        let enum_name = enum_name.trim();
+        let variant = variant.trim();
+        let def = defs.iter().find(|d| d.name == enum_name && d.is_enum)?;
+        let vi = def.variants.iter().position(|(v, _)| v == variant)?;
+        let vp = def.variants[vi].1.clone();
+        let empty: HashMap<String, String> = HashMap::new();
+        let scrutinee_cs = self.atom(scrutinee.trim(), &empty);
+        let result_cs = cs_ident(result.trim_start_matches('%').trim_start_matches('$'));
+        let mut out = String::new();
+        out.push_str(&format!(
+            "    {} __et_{result_cs} = {scrutinee_cs};\n",
+            cs_type(&format!("enum {enum_name}"))
+        ));
+        for (pi, p) in vp.iter().enumerate() {
+            let t = temps.get(pi).cloned().unwrap_or_default();
+            out.push_str(&format!(
+                "    {} {} = default;\n",
+                cs_type(p),
+                cs_ident(t.trim_start_matches('%').trim_start_matches('$'))
+            ));
+        }
+        out.push_str(&format!(
+            "    bool {result_cs} = (__et_{result_cs}.tag == {vi});\n"
+        ));
+        for (pi, _p) in vp.iter().enumerate() {
+            let t = temps.get(pi).cloned().unwrap_or_default();
+            let cname = cs_ident(t.trim_start_matches('%').trim_start_matches('$'));
+            out.push_str(&format!(
+                "    if (__et_{result_cs}.tag == {vi}) {{ {cname} = __et_{result_cs}.v{vi}_{pi}; }}\n"
+            ));
+        }
+        let _ = vp;
+        Some(out)
+    }
+
+    fn phi_decl(&self, ty: &str, name: &str) -> Option<String> {
+        Some(format!(
+            "  {} {} = default;\n",
+            cs_type(ty),
+            cs_ident(name)
+        ))
+    }
+
+    fn atom_ty(&self, atom: &str, vars: &HashMap<String, String>) -> Option<String> {
+        let a = atom.trim();
+        // littéral de chaîne : avant le test de '.' (un point décimal
+        // dans un texte comme "." ne doit pas être lu comme un f64)
+        if a.len() >= 2 && a.starts_with('"') && a.ends_with('"') {
+            return Some("string".to_string());
+        }
+        let key = a.trim_start_matches('%').trim_start_matches('$').trim();
+        if let Some(t) = vars.get(key) {
+            return Some(t.clone());
+        }
+        match a {
+            "true" | "false" => return Some("bool".to_string()),
+            _ => {}
+        }
+        if a.contains('.') || a.contains('e') || a.contains('E') {
+            return Some("f64".to_string());
+        }
+        if a.parse::<i64>().is_ok() {
+            return Some("i64".to_string());
+        }
+        None
+    }
+
+    fn binop(
+        &self,
+        op: &str,
+        l: &str,
+        r: &str,
+        l_ty: Option<&str>,
+        r_ty: Option<&str>,
+    ) -> Option<String> {
+        let sym = match op {
+            "MULTIPLY" => "*",
+            "DIVIDE" => "/",
+            "REMAINDER" => "%",
+            "SUBTRACT" => "-",
+            "ADD" => "+",
+            "LESSEQUAL" => "<=",
+            "GREATEREQUAL" => ">=",
+            "LESS" => "<",
+            "GREATER" => ">",
+            "NOTEQUAL" => "!=",
+            "EQUAL" => "==",
+            "MINUS" => "-",
+            "PLUS" => "+",
+            "AND" => "&&",
+            "OR" => "||",
+            "NOT" => "!",
+            _ => op,
+        };
+        let lt = l_ty.map(cs_type).unwrap_or_default();
+        let rt = r_ty.map(cs_type).unwrap_or_default();
+        let l_f = lt == "double";
+        let r_f = rt == "double";
+        if l_f || r_f {
+            let l2 = if l_f { l.to_string() } else { format!("(double){l}") };
+            let r2 = if r_f { r.to_string() } else { format!("(double){r}") };
+            return Some(format!("({l2} {sym} {r2})"));
+        }
+        match op {
+            "AND" => return Some(format!("({l} && {r})")),
+            "OR" => return Some(format!("({l} || {r})")),
+            "NOT" => return Some(format!("!({l})")),
+            _ => {}
+        }
+        None
+    }
+}
+
+/// Émission complète d'un programme C# : le prelude ouvre `namespace` +
+/// `Program`, `emit` ajoute les types imbriqués et les fonctions, et on ferme
+/// la classe + le namespace en fin. Une entropie `Main` appelle `main` (le
+/// point d'entrée du programme Mathlog) et propage son code de retour.
+pub fn emit_csharp(mir: &str) -> String {
+    let mut src = emit(mir, &CSharpBackend);
+    let has_main = parse_functions(mir).iter().any(|f| f.name == "main");
+    let closing = "    }\n}\n";
+    if has_main {
+        let main = "    static void Main()\n    {\n        Environment.ExitCode = (int)main();\n    }\n\n";
+        let idx = src.rfind(closing).unwrap_or(src.len());
+        src.insert_str(idx, main);
+    }
+    src.push_str(closing);
+    src
+}
+
+pub fn build_and_run_csharp(source: &str) -> Result<String, String> {
+    let dir = std::env::temp_dir().join(format!("ml_csharp_test_{}", unique_tag()));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let result = (|| -> Result<String, String> {
+        std::fs::write(dir.join("Program.cs"), source).map_err(|e| e.to_string())?;
+        std::fs::write(
+            dir.join("ML.csproj"),
+            "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n    <OutputType>Exe</OutputType>\n    <TargetFramework>net10.0</TargetFramework>\n    <ImplicitUsings>disable</ImplicitUsings>\n    <Nullable>disable</Nullable>\n    <AssemblyName>ML</AssemblyName>\n    <RootNamespace>Mathlog.Generated</RootNamespace>\n  </PropertyGroup>\n</Project>\n",
+        )
+        .map_err(|e| e.to_string())?;
+        let status = std::process::Command::new("dotnet")
+            .current_dir(&dir)
+            .args(["build", "--nologo", "-v:q", "-o", "out"])
+            .output()
+            .map_err(|e| format!("dotnet not found (installez le SDK .NET 10) : {e}"))?;
+        if !status.status.success() {
+            return Err(format!(
+                "build C# échoué :\n{}{}",
+                String::from_utf8_lossy(&status.stdout),
+                String::from_utf8_lossy(&status.stderr)
+            ));
+        }
+        let exe = if cfg!(windows) { "out/ML.exe" } else { "out/ML" };
+        let out = std::process::Command::new(dir.join(exe))
+            .current_dir(&dir)
+            .output()
+            .map_err(|e| e.to_string())?;
+        Ok(format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ))
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
+/// Compile+exécute une source Mathlog via la cible C# (.NET).
+pub fn run_csharp_mir(mir: &str) -> Result<String, String> {
+    build_and_run_csharp(&emit_csharp(mir))
+}
+
 
 #[cfg(test)]
 mod rust_nested_field_type_tests {
@@ -3090,8 +3873,132 @@ mod rust_nested_field_type_tests {
         assert_eq!(rs_field_type("string", &d), "String");
         assert_eq!(rs_field_type("array<Inner>", &d), "Vec<Inner>");
 
-        let out = RsBackend::new().type_decls(&d);
+        let out = {
+            let mut backend = RsBackend::new();
+            backend.set_defs(&d);
+            backend.type_decls(&d)
+        };
         assert!(out.contains("pub inner: Inner"), "got:\n{out}");
         assert!(!out.contains("pub inner: i64"), "got:\n{out}");
+    }
+}
+
+#[cfg(test)]
+mod csharp_backend_tests {
+    use super::*;
+    use std::process::Command;
+
+    fn dotnet_available() -> bool {
+        Command::new("dotnet")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    #[test]
+    fn cs_type_maps_mir_types() {
+        assert_eq!(cs_type("i64"), "long");
+        assert_eq!(cs_type("i32"), "long");
+        assert_eq!(cs_type("f64"), "double");
+        assert_eq!(cs_type("bool"), "bool");
+        assert_eq!(cs_type("string"), "string");
+        assert_eq!(cs_type("array<i64>"), "long[]");
+        assert_eq!(cs_type("array<string>"), "string[]");
+        assert_eq!(cs_type("array<array<i64>>"), "long[][]");
+        assert_eq!(cs_type("struct Point"), "Point");
+        assert_eq!(cs_type("enum Shape"), "Shape");
+        assert_eq!(cs_type("nil"), "double");
+        assert_eq!(cs_type("void"), "void");
+        assert_eq!(cs_type("unknown"), "double");
+    }
+
+    #[test]
+    fn cs_ident_escapes_keywords_and_numeric_temps() {
+        assert_eq!(cs_ident("%0"), "t0");
+        assert_eq!(cs_ident("$x"), "x");
+        assert_eq!(cs_ident("class"), "@class");
+        assert_eq!(cs_ident("value"), "@value");
+        assert_eq!(cs_ident("normal"), "normal");
+    }
+
+    #[test]
+    fn cs_string_literal_converts_escapes() {
+        assert_eq!(cs_string_literal("\"a\\nb\""), "\"a\\nb\"");
+        assert_eq!(cs_string_literal("\"q\\\"z\""), "\"q\\\"z\"");
+        assert_eq!(cs_string_literal("\"tab\\there\""), "\"tab\\there\"");
+        assert_eq!(cs_string_literal("\"back\\\\slash\""), "\"back\\\\slash\"");
+    }
+
+    #[test]
+    fn csharp_emit_has_entrypoint_and_no_dollar_leak() {
+        let mir = "fn main() -> i32 {\nblock0:\n  %0 = convert 1 to i64;\n  let $x: i64 = %0;\n  %1: nil = call print($x);\n  return 0;\n}\n";
+        let out = emit_csharp(mir);
+        assert!(out.contains("static long main()"), "got:\n{out}");
+        assert!(out.contains("static void Main()"), "got:\n{out}");
+        assert!(out.contains("Environment.ExitCode"), "got:\n{out}");
+        // un `convert` non annoté doit être typé par sa cible (i64), pas f64
+        assert!(out.contains("long t0 = (long)(1)"), "got:\n{out}");
+        assert!(out.contains("long x = t0"), "got:\n{out}");
+        assert!(!out.contains("$x") && !out.contains("%0"), "leak MIR nom: {out}");
+    }
+
+    #[test]
+    fn csharp_field_assignment_translates_target() {
+        let b = CSharpBackend;
+        // la cible MIR est brute ($p2) ; la valeur est déjà traduite par le
+        // émetteur générique (qui passe une expression MIR traduite).
+        let stmt = b.field_assign_stmt("$p2", "x", "v + 1").expect("field assign");
+        assert_eq!(stmt, "  p2.x = v + 1;\n");
+    }
+
+    #[test]
+    fn csharp_enum_uses_payload_fields() {
+        let defs = parse_type_defs("enum Shape { Circle (f64) }\n");
+        let init = CSharpBackend
+            .enum_construct(
+                &defs,
+                "Shape",
+                "Circle",
+                &["2.0".to_string()],
+                "enum Shape",
+            )
+            .expect("enum construct");
+        assert_eq!(init, "new Shape { tag = 0, v0_0 = 2.0 }");
+        // et l'accès de payload couvre le même nom (v0_0)
+        let line = "test %r = enum_match(%s, Shape.Circle) -> [%t1];";
+        let code = CSharpBackend
+            .enum_test(&defs, line)
+            .expect("enum test");
+        assert!(code.contains("v0_0"), "got:\n{code}");
+        assert!(!code.contains('$'), "leak '$': {code}");
+    }
+
+    #[test]
+    fn csharp_target_matches_interpreter_on_examples() {
+        if !dotnet_available() {
+            // pas de SDK .NET : le test est skip, pas échoué
+            return;
+        }
+        let dir = env!("CARGO_MANIFEST_DIR");
+        for ex in [
+            "hello", "factorial", "arrays", "for_loop", "first_app", "foreach",
+            "capabilities", "adhan", "structs", "enums", "strings", "mini_eval",
+            "scicalc",
+        ] {
+            let path = format!("{dir}/examples/{ex}.mlog");
+            // comme `mlc build` : load_program élargit les `use "..."`, puis
+            // analyse; run_source_target(source) ne fait pas cette expansion.
+            let mir = crate::analyze_program(&crate::load_program(&path).expect("load program"))
+                .expect("analyze")
+                .mir
+                .render();
+            let expected = crate::run_program(&crate::load_program(&path).expect("load program"))
+                .expect("interpreter")
+                .output;
+            let got = build_and_run_csharp(&emit_csharp(&mir))
+                .unwrap_or_else(|e| panic!("{ex} (C#): {e}"));
+            assert_eq!(got, expected, "{ex} via csharp");
+        }
     }
 }

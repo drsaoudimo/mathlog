@@ -69,6 +69,27 @@ cargo run --bin mlrepl
 - `mlwasm` (`src/bin/mlwasm.rs`): نقطة دخول تجريبية لـ WASM (`ml_run`)
   (غير مصرّح بها في `Cargo.toml`).
 
+## الأهداف المتعددة المنصات (backends)
+
+من نفس MIR يُنتج `mlc` أهدافاً تُبنى وتُنفَّذ فعلياً (وليس سقوفاً فقط):
+
+- `c` / `native` — C + gcc.
+- `js` — JavaScript على Node ومتصفح (مع `mljs build` ينتج `app.js` و`index.html`).
+- `rust` — Rust عبر `rustc`.
+- `wasm` — wasm32 (cdylib) مع صفحة HTML يحمل الملف الضمني (لا خادم مطلوب).
+- `web` — صفحة HTML واحدة بكود JS مضمّن.
+- `csharp` — .NET/C# يُبنى بـ `dotnet build` وينفَّذ على Windows/Linux/macOS
+  (والأندرويد لاحقاً عبر .NET MAUI). أمثلة:
+
+  ```
+  mlc run examples/hello.mlog --target csharp
+  mlc build examples/hello.mlog --target csharp -o build/app --run
+  ```
+
+التنفيذ: `CSharpBackend` في `src/mir_backend.rs` + التفاف `mlc` في
+`src/bin/mlc.rs`. الاختبارات: `cargo test` يقارن مخرجات C# بلالمفسّر على
+النماذج الـ13 (يُتخطى إذا لم يوجد SDK .NET).
+
 ## الدلالات الأولية
 
 - Literal العدد الصحيح غير المصرح بنوعه يكون `i32` عندما fits، وإلا `i64`.

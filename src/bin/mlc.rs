@@ -1,4 +1,4 @@
-use mathlog::mir_backend::{build_and_run_c, build_and_run_js, build_and_run_rs, emit_c, emit_js, emit_rs};
+use mathlog::mir_backend::{build_and_run_c, build_and_run_csharp, build_and_run_js, build_and_run_rs, emit_c, emit_csharp, emit_js, emit_rs};
 use mathlog::{analyze_program, format_diagnostic, load_program, run_program};
 use std::env;
 use std::fs;
@@ -12,8 +12,8 @@ fn usage() {
          \x20 mlc check <file.mlog>              semantic/type check\n\
          \x20 mlc mir   <file.mlog>              print Mathlog IR\n\
          \x20 mlc run   <file.mlog>              execute with the bootstrap interpreter
-                  \x20 mlc run   <file.mlog> --target c|js|rust|wasm|web  compile and run
-                  \x20 mlc build <file.mlog> --target c|js|rust|wasm|web [-o dir] [--run]
+                  \x20 mlc run   <file.mlog> --target c|js|rust|wasm|web|csharp  compile and run
+                                   \x20 mlc build <file.mlog> --target c|js|rust|wasm|web|csharp [-o dir] [--run]
          \x20                                       emit artifacts (and run with --run)\n\
          \x20 mlc --help"
     );
@@ -281,6 +281,17 @@ fn main() -> ExitCode {
                         ExitCode::FAILURE
                     }
                 }
+            } else if target == "csharp" {
+                match build_and_run_csharp(&emit_csharp(&mir)) {
+                    Ok(output) => {
+                        print!("{output}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(error) => {
+                        eprintln!("{error}");
+                        ExitCode::FAILURE
+                    }
+                }
             } else if target == "wasm" {
                 let tmp = env::temp_dir().join(format!("mathlog-wasm-run-{}", std::process::id()));
                 let _ = fs::remove_dir_all(&tmp);
@@ -445,6 +456,53 @@ fn main() -> ExitCode {
                     }
                 }
                 println!("écrit : {dir}/mathlog.wasm, app.js et index.html");
+                return ExitCode::SUCCESS;
+            }
+            if target == "csharp" {
+                let cs = emit_csharp(&mir);
+                fs::write(Path::new(&dir).join("Program.cs"), &cs).expect("write Program.cs");
+                fs::write(
+                    Path::new(&dir).join("ML.csproj"),
+                    "<Project Sdk=\"Microsoft.NET.Sdk\">\n\
+                     \x20 <PropertyGroup>\n\
+                     \x20  <OutputType>Exe</OutputType>\n\
+                     \x20  <TargetFramework>net10.0</TargetFramework>\n\
+                     \x20  <ImplicitUsings>disable</ImplicitUsings>\n\
+                     \x20  <Nullable>disable</Nullable>\n\
+                     \x20  <AssemblyName>ML</AssemblyName>\n\
+                     \x20  <RootNamespace>Mathlog.Generated</RootNamespace>\n\
+                     \x20 </PropertyGroup>\n\
+                     </Project>\n",
+                )
+                .expect("write ML.csproj");
+                let ok = Command::new("dotnet")
+                    .current_dir(&dir)
+                    .args(["build", "--nologo", "-v:q", "-o", "out"])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if !ok {
+                    eprintln!("error: dotnet build failed (SDK .NET 10 requis)");
+                    return ExitCode::FAILURE;
+                }
+                if want_run {
+                    let exe = if cfg!(windows) { "out/ML.exe" } else { "out/ML" };
+                    match Command::new(Path::new(&dir).join(exe)).output() {
+                        Ok(output) => {
+                            print!(
+                                "{}{}",
+                                String::from_utf8_lossy(&output.stdout),
+                                String::from_utf8_lossy(&output.stderr)
+                            );
+                            return ExitCode::SUCCESS;
+                        }
+                        Err(error) => {
+                            eprintln!("error: {error}");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                }
+                println!("écrit : {dir}/Program.cs, ML.csproj et out/ML (cd {dir} && dotnet run)");
                 return ExitCode::SUCCESS;
             }
             let c = emit_c(&mir);
