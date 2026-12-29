@@ -30,8 +30,7 @@ fn main() {
                     Err(e) => eprintln!("{e}"),
                 }
             } else {
-                let mir = mathlog::mir_of_source(&src)
-                    .unwrap_or_else(|e| format_diagnostic(&src, &e));
+                let mir = mir_from_path(&path, &src);
                 match build_and_run_js(&emit_js(&mir)) {
                     Ok(out) => print!("{out}"),
                     Err(e) => eprintln!("{e}"),
@@ -52,7 +51,7 @@ fn main() {
             let mir = if src.contains("block0:") {
                 src
             } else {
-                mir_from_source(&src)
+                mir_from_path(&path, &src)
             };
             let js = emit_js(&mir);
             fs::create_dir_all(&outdir).ok();
@@ -77,6 +76,17 @@ fn trim_ext(p: &str) -> String {
     stem.to_string()
 }
 
-fn mir_from_source(src: &str) -> String {
-    mathlog::mir_of_source(src).unwrap_or_default()
+/// MIR of a `.mlog` file, expanding `use "path";` imports. Compilation errors
+/// are fatal: an empty artifact must never be written silently.
+fn mir_from_path(path: &str, src: &str) -> String {
+    let result = mathlog::load_program(path)
+        .and_then(|program| mathlog::analyze_program(&program))
+        .map(|analysis| analysis.mir.render());
+    match result {
+        Ok(mir) => mir,
+        Err(e) => {
+            eprintln!("{}", format_diagnostic(src, &e));
+            std::process::exit(1);
+        }
+    }
 }

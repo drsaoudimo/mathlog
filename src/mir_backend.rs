@@ -467,7 +467,27 @@ impl Backend for CBackend {
          \x20   if (!b) return \"\";\n\
          \x20   snprintf(b, 16, \"%02lld:%02lld\", h, mi);\n\
          \x20   return b;\n\
-         \x20 }\n\n"
+         \x20 }\n\n\
+         /* builtins de chaînes : char_at / str_slice / str_contains */\n\
+         static const char* char_at(const char* s, long long i) {\n\
+         \x20   long long n = (long long)strlen(s);\n\
+         \x20   if (i < 0 || i >= n) return \"\";\n\
+         \x20   char* b = (char*)malloc(2);\n\
+         \x20   if (!b) return \"\";\n\
+         \x20   b[0] = s[i]; b[1] = 0;\n\
+         \x20   return b;\n\
+         \x20 }\n\
+         static const char* str_slice(const char* s, long long a, long long b) {\n\
+         \x20   long long n = (long long)strlen(s);\n\
+         \x20   if (a < 0) a = 0;\n\
+         \x20   if (b > n) b = n;\n\
+         \x20   if (b <= a) return \"\";\n\
+         \x20   char* r = (char*)malloc((size_t)(b - a) + 1);\n\
+         \x20   if (!r) return \"\";\n\
+         \x20   memcpy(r, s + a, (size_t)(b - a)); r[b - a] = 0;\n\
+         \x20   return r;\n\
+         \x20 }\n\
+         static bool str_contains(const char* h, const char* n) { return strstr(h, n) != NULL; }\n\n"
             .to_string()
     }
 
@@ -663,6 +683,18 @@ function format_hm(minutes) {
   function p2(n) { return (n < 10 ? "0" : "") + n; }
   return p2(h) + ":" + p2(mi);
 }
+/* builtins de chaînes (char_at / str_slice / str_contains — comme l'interpréteur) */
+function char_at(s, i) {
+  s = String(s); i = Math.trunc(i);
+  if (i < 0 || i >= s.length) return "";
+  return s.charAt(i);
+}
+function str_slice(s, a, b) {
+  s = String(s); a = Math.max(0, Math.trunc(a)); b = Math.min(s.length, Math.trunc(b));
+  if (b < a) return "";
+  return s.substring(a, b);
+}
+function str_contains(h, n) { return String(h).indexOf(String(n)) >= 0; }
 "#;
 
 impl Backend for JsBackend {
@@ -1154,6 +1186,23 @@ impl<T: MLLen + ?Sized> MLLen for &T {
 }
 fn ml_len_arg<T: MLLen + ?Sized>(x: &T) -> i64 {
     x.ml_len()
+}
+fn char_at<S: AsRef<str>>(s: S, i: i64) -> String {
+    if i < 0 {
+        return String::new();
+    }
+    s.as_ref().chars().nth(i as usize).map(|c| c.to_string()).unwrap_or_default()
+}
+fn str_slice<S: AsRef<str>>(s: S, a: i64, b: i64) -> String {
+    let a = a.max(0) as usize;
+    let b = b.max(0) as usize;
+    if b <= a {
+        return String::new();
+    }
+    s.as_ref().chars().skip(a).take(b - a).collect()
+}
+fn str_contains<H: AsRef<str>, N: AsRef<str>>(h: H, n: N) -> bool {
+    h.as_ref().contains(n.as_ref())
 }
 fn format_hm(minutes: f64) -> String {
     let mut m = minutes.floor() as i64 % 1440;

@@ -503,4 +503,54 @@ mod tests {
             "LET:x=14\nLET:y=33\nVAL:30\n"
         );
     }
+
+    #[test]
+    fn scicalc_engine_evaluates_demo() {
+        let program = load_program("examples/scicalc.mlog").unwrap();
+        let result = run_program(&program).unwrap();
+        assert_eq!(result.value, Value::I32(0));
+        let expected = "\
+2 + 3 * 4 =
+14
+(1 + 2) * 3 =
+9
+10 / 4 =
+2.5
+2 ^ 10 =
+1024
+sqrt(16) + 5! =
+124
+exp(0) + ln(1) =
+1
+-2 ^ 2 =
+-4
+round(pi * 1000) =
+3142
+0.1 + 0.2 =
+0.3
+x =
+15
+y =
+33
+y - x =
+18
+2 + =>
+syntax error
+2 $ 3 =>
+unexpected '$'
+1 / 0 is error:
+true
+";
+        assert_eq!(result.output, expected);
+    }
+
+    #[test]
+    fn scicalc_lowers_to_mir_for_web_backend() {
+        // the web page is produced by the JS backend from this MIR
+        let source = std::fs::read_to_string("examples/scicalc.mlog").unwrap();
+        let mir = mir_of_source(&source).unwrap();
+        assert!(mir.contains("fn calc("), "calc must be exported: {mir}");
+        assert!(mir.contains("fn calc_check("));
+        assert!(mir.contains("fn env_set("));
+    }
 }
