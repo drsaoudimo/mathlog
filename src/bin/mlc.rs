@@ -1,6 +1,7 @@
 use mathlog::mir_backend::{
     build_and_run_c, build_and_run_c_sdl, build_and_run_csharp, build_and_run_js,
-    build_and_run_rs, emit_c, emit_c_game, emit_csharp, emit_js, emit_rs,
+    build_and_run_rs, emit_c, emit_c_game, emit_csharp, emit_csharp_winforms,
+    emit_js, emit_rs, windows_csproj,
 };
 use mathlog::{analyze_program, format_diagnostic, load_program, run_program};
 use std::env;
@@ -15,8 +16,8 @@ fn usage() {
          \x20 mlc check <file.mlog>              semantic/type check\n\
          \x20 mlc mir   <file.mlog>              print Mathlog IR\n\
          \x20 mlc run   <file.mlog>              execute with the bootstrap interpreter
-                  \x20 mlc run   <file.mlog> --target c|js|rust|wasm|web|csharp|game  compile and run
-                                   \x20 mlc build <file.mlog> --target c|js|rust|wasm|web|csharp|game [-o dir] [--run]
+                  \x20 mlc run   <file.mlog> --target c|js|rust|wasm|web|csharp|game|windows  compile and run
+                                   \x20 mlc build <file.mlog> --target c|js|rust|wasm|web|csharp|game|windows [-o dir] [--run]
          \x20                                       emit artifacts (and run with --run)\n\
          \x20 mlc --help"
     );
@@ -36,6 +37,41 @@ fn run_js(mir: &str) -> Result<String, String> {
 
 fn run_c(mir: &str) -> Result<String, String> {
     build_and_run_c(&emit_c(mir))
+}
+
+/// Écrit un projet WinForms (C#) dans `dir` et le compile avec `dotnet build`.
+fn build_windows_project(dir: &Path, mir: &str) -> bool {
+    let cs = emit_csharp_winforms(mir);
+    fs::write(dir.join("Program.cs"), &cs).expect("write Program.cs");
+    fs::write(dir.join("MathlogApp.csproj"), windows_csproj()).expect("write MathlogApp.csproj");
+    let mut cmd = match mathlog::mir_backend::dotnet_command() {
+        Some(c) => c,
+        None => return false,
+    };
+    cmd.current_dir(dir)
+        .args(["build", "--nologo", "-v:q", "-o", "out"]);
+    cmd.status().map(|s| s.success()).unwrap_or(false)
+}
+
+/// Exécute le mode `--selftest` du programme Windows compilé.
+fn run_windows(dir: &Path) -> bool {
+    match Command::new(Path::new(dir).join("out/MathlogApp"))
+        .arg("--selftest")
+        .output()
+    {
+        Ok(output) => {
+            print!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            output.status.success()
+        }
+        Err(error) => {
+            eprintln!("error: {error}");
+            false
+        }
+    }
 }
 
 fn run_rs(mir: &str) -> Result<String, String> {
@@ -284,6 +320,25 @@ fn main() -> ExitCode {
                         ExitCode::FAILURE
                     }
                 }
+            } else if target == "windows" {
+                let dir = std::env::temp_dir().join(format!("ml_run_windows_{}", std::process::id()));
+                let _ = fs::create_dir_all(&dir);
+                if !build_windows_project(&dir, &mir) {
+                    eprintln!("error: dotnet build failed (SDK .NET 10 requis)");
+                    return ExitCode::FAILURE;
+                }
+                if want_run {
+                    if cfg!(windows) {
+                        if !run_windows(Path::new(&dir)) {
+                            eprintln!("error: exécution Windows échouée (build réussi)");
+                            return ExitCode::FAILURE;
+                        }
+                    } else {
+                        println!("note : build WinForms vérifié ici ; l'exécution GUI nécessite Windows (le binaire contient aussi --selftest)");
+                    }
+                }
+                println!("écrit : {}/Program.cs, MathlogApp.csproj", dir.display());
+                return ExitCode::SUCCESS;
             } else if target == "csharp" {
                 match build_and_run_csharp(&emit_csharp(&mir)) {
                     Ok(output) => {
@@ -470,6 +525,24 @@ fn main() -> ExitCode {
                     }
                 }
                 println!("écrit : {dir}/mathlog.wasm, app.js et index.html");
+                return ExitCode::SUCCESS;
+            }
+            if target == "windows" {
+                if !build_windows_project(Path::new(&dir), &mir) {
+                    eprintln!("error: dotnet build failed (SDK .NET 10 requis)");
+                    return ExitCode::FAILURE;
+                }
+                if want_run {
+                    if cfg!(windows) {
+                        if !run_windows(Path::new(&dir)) {
+                            eprintln!("error: exécution Windows échouée (build réussi)");
+                            return ExitCode::FAILURE;
+                        }
+                    } else {
+                        println!("note : build WinForms vérifié ici ; l'exécution GUI nécessite Windows (le binaire contient aussi --selftest)");
+                    }
+                }
+                println!("écrit : {dir}/Program.cs, MathlogApp.csproj (cd {dir} && dotnet run)");
                 return ExitCode::SUCCESS;
             }
             if target == "csharp" {

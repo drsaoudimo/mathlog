@@ -157,7 +157,10 @@ fn parse_mir_assign(line: &str) -> Option<(String, String, String, bool)> {
         let (lhs, expr) = rest.split_once('=').unwrap_or((rest, ""));
         let lhs = lhs.trim();
         let (name, ty) = match lhs.split_once(':') {
-            Some((n, t)) => (n.trim().to_string(), t.trim().to_string()),
+            Some((n, t)) => (
+                n.trim().trim_start_matches('%').to_string(),
+                t.trim().to_string(),
+            ),
             // Pas d'annotation : un `convert X to T` produit bien un T
             // (sinon le temps serait typé f64 à tort et les cibles typées
             // C#/Rust émettraient une conversion f64 -> i64 inutile/erreur).
@@ -167,7 +170,10 @@ fn parse_mir_assign(line: &str) -> Option<(String, String, String, bool)> {
                     .strip_prefix("convert ")
                     .and_then(|r| r.split(" to ").nth(1))
                     .map(|s| s.trim().to_string());
-                (lhs.to_string(), ty.unwrap_or_else(|| "f64".to_string()))
+                (
+                    lhs.trim_start_matches('%').to_string(),
+                    ty.unwrap_or_else(|| "f64".to_string()),
+                )
             }
         };
         return Some((name, ty, expr.trim().to_string(), false));
@@ -783,6 +789,25 @@ static double ml_print_raw_d(double v) { if (fabs(v) < 1e15 && v == floor(v)) pr
 static double ml_print_raw_bool(_Bool v) { printf("%s", v ? "true" : "false"); return 0.0; }
 "#;
 
+/// Les arguments reçus par `call` sont déjà traduits en C (`%1` -> `t1`).
+/// Pour les builtins qui ont besoin du TYPE (`len`), on remonte au nom MIR
+/// quand le nom traduit n'est pas une variable connue : `t1` -> `1`.
+fn mir_key(raw: &str, vars: &HashMap<String, String>) -> String {
+    let raw = raw.trim();
+    if vars.contains_key(raw) {
+        return raw.to_string();
+    }
+    if let Some(num) = raw.strip_prefix('t') {
+        if !num.is_empty()
+            && num.chars().all(|c| c.is_ascii_digit())
+            && vars.contains_key(num)
+        {
+            return num.to_string();
+        }
+    }
+    raw.trim_start_matches('%').trim_start_matches('$').to_string()
+}
+
 impl Backend for CBackend {
     fn name(&self) -> &'static str {
         if self.sdl { "game" } else { "c" }
@@ -1035,8 +1060,8 @@ impl Backend for CBackend {
             "print_raw" => {
                 let raw = args.trim();
                 let a = self.atom(raw, _vars);
-                let key = raw.trim_start_matches('%').trim_start_matches('$').trim();
-                let ty = _vars.get(key).cloned().unwrap_or_default();
+                let key = mir_key(raw, _vars);
+                let ty = _vars.get(&key).cloned().unwrap_or_default();
                 let helper = if (raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"'))
                     || ty == "string"
                     || ty == "&string"
@@ -1054,8 +1079,8 @@ impl Backend for CBackend {
             "len" => {
                 let raw = args.trim();
                 let a = self.atom(raw, _vars);
-                let key = raw.trim_start_matches('%').trim_start_matches('$').trim();
-                let ty = _vars.get(key).cloned().unwrap_or_default();
+                let key = mir_key(raw, _vars);
+                let ty = _vars.get(&key).cloned().unwrap_or_default();
                 let is_str = (raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"'))
                     || ty == "string"
                     || ty == "&string";
@@ -4359,6 +4384,119 @@ pub fn emit_csharp(mir: &str) -> String {
     src
 }
 
+/// Projet C# WinForms (Windows) généré à partir du MIR.
+/// La logique MIR est compilée en C# et exposée dans `Mathlog.Generated.Program`
+/// ; une fenêtre affiche la sortie de `main()` et un mode `--selftest` exécute
+/// la logique sans interface (utile en CI/terminal).
+/// Le SDK .NET peut vivre hors PATH (image minimale) : on privilégie
+/// /var/tmp/dotnet/dotnet s'il répond, sinon le `dotnet` du PATH.
+pub fn dotnet_command() -> Option<std::process::Command> {
+    for candidate in ["/var/tmp/dotnet/dotnet", "dotnet"] {
+        let ok = std::process::Command::new(candidate)
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if ok {
+            return Some(std::process::Command::new(candidate));
+        }
+    }
+    None
+}
+
+/// Projet C# WinForms (Windows) généré à partir du MIR.
+pub fn windows_csproj() -> String {
+    "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n    <OutputType>WinExe</OutputType>\n    <TargetFramework>net10.0-windows</TargetFramework>\n    <UseWindowsForms>true</UseWindowsForms>\n    <EnableWindowsTargeting>true</EnableWindowsTargeting>\n    <ImplicitUsings>disable</ImplicitUsings>\n    <Nullable>disable</Nullable>\n    <AssemblyName>MathlogApp</AssemblyName>\n    <RootNamespace>Mathlog.Generated</RootNamespace>\n    <NoWarn>CS0164;CS0219</NoWarn>\n  </PropertyGroup>\n</Project>\n"
+        .to_string()
+}
+
+pub fn emit_csharp_winforms(mir: &str) -> String {
+    let mut src = emit_csharp(mir);
+    // Remplace l'entrée console générée par une entrée GUI + --selftest.
+    let auto = "    static void Main()\n    {\n        Environment.ExitCode = (int)main();\n    }\n\n";
+    let ui = "\
+    public static string RunCaptured()
+    {
+        var sw = new System.IO.StringWriter();
+        var old = Console.Out;
+        Console.SetOut(sw);
+        try { main(); } finally { Console.SetOut(old); }
+        return sw.ToString();
+    }
+
+    public static void WinMain(string[] args)
+    {
+        if (args != null && Array.Exists(args, a => a == \"--selftest\"))
+        {
+            Console.SetOut(new System.IO.StringWriter());
+            main();
+            return;
+        }
+        System.Windows.Forms.Application.EnableVisualStyles();
+        System.Windows.Forms.Application.Run(new MainForm());
+    }
+
+    public sealed class MainForm : System.Windows.Forms.Form
+    {
+        private readonly System.Windows.Forms.TextBox _out;
+        private readonly System.Windows.Forms.Button _run;
+        public MainForm()
+        {
+            Text = \"Mathlog\";
+            Width = 760;
+            Height = 520;
+            _out = new System.Windows.Forms.TextBox
+            {
+                Multiline = true,
+                ScrollBars = System.Windows.Forms.ScrollBars.Both,
+                Dock = System.Windows.Forms.DockStyle.Fill,
+                ReadOnly = true,
+            };
+            _run = new System.Windows.Forms.Button { Text = \"Run\", Dock = System.Windows.Forms.DockStyle.Top };
+            _run.Click += (s, e) => _out.Text = RunCaptured();
+            Controls.Add(_out);
+            Controls.Add(_run);
+        }
+    }
+
+";
+    if let Some(idx) = src.find(auto) {
+        src.replace_range(idx..idx + auto.len(), ui);
+    } else {
+        src.push_str(&ui);
+    }
+    src.push_str(
+        "namespace Mathlog.App.Entry\n{\n    using System;\n    static class Entry\n    {\n        [STAThread]\n        static void Main(string[] args) => Mathlog.Generated.Program.WinMain(args);\n    }\n}\n",
+    );
+    src
+}
+
+/// Compile le projet WinForms (build only : le runtime WindowsDesktop n'existe
+/// pas sur Linux, l'exécution graphique reste de la ressort du Windows).
+/// Renvoie la sortie de `dotnet build` en cas d'échec.
+pub fn build_windows(source: &str) -> Result<String, String> {
+    let dir = std::env::temp_dir().join(format!("ml_windows_test_{}", unique_tag()));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let result = (|| -> Result<String, String> {
+        std::fs::write(dir.join("Program.cs"), source).map_err(|e| e.to_string())?;
+        std::fs::write(dir.join("MathlogApp.csproj"), windows_csproj()).map_err(|e| e.to_string())?;
+        let mut cmd = dotnet_command().ok_or("dotnet not found (installez le SDK .NET 10)")?;
+        cmd.current_dir(&dir)
+            .args(["build", "--nologo", "-v:q", "-o", "out"]);
+        let status = cmd.output().map_err(|e| e.to_string())?;
+        if !status.status.success() {
+            return Err(format!(
+                "build WinForms échoué :\n{}\n{}",
+                String::from_utf8_lossy(&status.stdout),
+                String::from_utf8_lossy(&status.stderr)
+            ));
+        }
+        Ok("build WinForms OK\n".to_string())
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
 pub fn build_and_run_csharp(source: &str) -> Result<String, String> {
     let dir = std::env::temp_dir().join(format!("ml_csharp_test_{}", unique_tag()));
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -4369,11 +4507,10 @@ pub fn build_and_run_csharp(source: &str) -> Result<String, String> {
             "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n    <OutputType>Exe</OutputType>\n    <TargetFramework>net10.0</TargetFramework>\n    <ImplicitUsings>disable</ImplicitUsings>\n    <Nullable>disable</Nullable>\n    <AssemblyName>ML</AssemblyName>\n    <RootNamespace>Mathlog.Generated</RootNamespace>\n  </PropertyGroup>\n</Project>\n",
         )
         .map_err(|e| e.to_string())?;
-        let status = std::process::Command::new("dotnet")
-            .current_dir(&dir)
-            .args(["build", "--nologo", "-v:q", "-o", "out"])
-            .output()
-            .map_err(|e| format!("dotnet not found (installez le SDK .NET 10) : {e}"))?;
+        let mut cmd = dotnet_command().ok_or("dotnet not found (installez le SDK .NET 10)")?;
+        cmd.current_dir(&dir)
+            .args(["build", "--nologo", "-v:q", "-o", "out"]);
+        let status = cmd.output().map_err(|e| e.to_string())?;
         if !status.status.success() {
             return Err(format!(
                 "build C# échoué :\n{}{}",
@@ -4439,11 +4576,7 @@ mod csharp_backend_tests {
     use std::process::Command;
 
     fn dotnet_available() -> bool {
-        Command::new("dotnet")
-            .arg("--version")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
+        dotnet_command().is_some()
     }
 
     #[test]

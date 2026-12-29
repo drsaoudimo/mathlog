@@ -507,3 +507,49 @@ fn mini_lexer_matches_c_backend() {
         }
     }
 }
+
+#[test]
+fn windows_target_builds_winforms_project() {
+    if mathlog::mir_backend::dotnet_command().is_none() {
+        eprintln!("dotnet absent : test ignoré");
+        return;
+    }
+    let src = std::fs::read_to_string(format!("{}/hello.mlog", examples_dir())).expect("read hello");
+    let mir = mathlog::mir_of_source(&src).expect("MIR");
+    let cs = mathlog::mir_backend::emit_csharp_winforms(&mir);
+    assert!(cs.contains("class MainForm"), "UI WinForms manquante");
+    assert!(cs.contains("--selftest"), "mode --selftest manquant");
+    let out = mathlog::mir_backend::build_windows(&cs).expect("build WinForms");
+    assert!(out.contains("build WinForms OK"), "got: {out}");
+}
+
+#[test]
+fn mini_eval_and_parser_match_c_and_js() {
+    // Régression : les temporaires `%1: string` doivent rester des chaînes
+    // côté C (sinon `len` émet sizeof et le programme affiche 0 / crash).
+    let mlc = env!("CARGO_BIN_EXE_mlc");
+    for name in ["mini_eval", "mini_parser"] {
+        let example = format!("{}/examples/{}.mlog", env!("CARGO_MANIFEST_DIR"), name);
+        let interp = Command::new(mlc).arg("run").arg(&example).output().expect("interp");
+        assert!(interp.status.success(), "{name}: interpreter failed");
+        for target in ["c", "js"] {
+            let out = Command::new(mlc)
+                .arg("run")
+                .arg(&example)
+                .arg("--target")
+                .arg(target)
+                .output()
+                .expect("backend");
+            assert!(
+                out.status.success(),
+                "{name} ({target}): {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&interp.stdout),
+                String::from_utf8_lossy(&out.stdout),
+                "{name} ({target}) differs from interpreter"
+            );
+        }
+    }
+}

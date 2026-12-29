@@ -90,6 +90,16 @@ cargo run --bin mlrepl
 `src/bin/mlc.rs`. الاختبارات: `cargo test` يقارن مخرجات C# بلالمفسّر على
 النماذج الـ13 (يُتخطى إذا لم يوجد SDK .NET).
 
+- `windows` — مشروع C#/WinForms حقيقي (`net10.0-windows` + `UseWindowsForms`):
+  يولّد نافذة فيها زر Run يعرض مخطط `main()`، ووضع `--selftest` ينفّذ المنطق
+  بدون واجهة (مناسب للـCI/الترمينال). يُبنى بـ `dotnet build`؛ على Linux
+  يُستخدم `EnableWindowsTargeting` (البناء ينجح)، بينما تنفيذ الواجهة يحتاج Windows.
+  ```
+  mlc build examples/hello.mlog --target windows -o build/windows
+  mlc run examples/hello.mlog --target windows --run
+  ```
+  الاختبار: `windows_target_builds_winforms_project` (يُتخطى إن لم يوجد SDK .NET).
+
 - `game` — C/SDL2 حقيقي (نافذة، renderer، حلقة أحداث، مستطيلات)؛ يحتاج ملفات
   تطوير SDL2 (`pkg-config sdl2`). مثال:
   ```
