@@ -551,6 +551,11 @@ pub trait Backend {
     fn field_assign_stmt(&self, _target: &str, _field: &str, _value: &str) -> Option<String> {
         None
     }
+    /// Comparaison de deux chaînes (`==` / `!=`) : par défaut l'opérateur
+    /// par défaut, les cibles dont `==` compare des pointeurs (C) le surchargent.
+    fn str_cmp(&self, _l: &str, _r: &str, _equal: bool) -> Option<String> {
+        None
+    }
     /// Énoncé `arr[idx] = value;` (affectation d'élément de tableau).
     fn index_assign_stmt(&self, _arr: &str, _idx: &str, _val: &str) -> Option<String> {
         None
@@ -611,6 +616,22 @@ fn c_ret(t: &str) -> String {
         "string" => "const char*".to_string(),
         _ => "long long".to_string(),
     }
+}
+
+/// Prototypes de toutes les fonctions (C : appels avant définition,
+/// récursivité, ordre arbitrary des définitions).
+fn c_prototypes(funcs: &[Func]) -> String {
+    let mut out = String::new();
+    for f in funcs {
+        let params: Vec<String> = f
+            .params
+            .iter()
+            .map(|(n, t)| format!("{} {}", c_type(t), n))
+            .collect();
+        let ret: String = if f.void { "void".to_string() } else { c_ret(&f.ret) };
+        out.push_str(&format!("{ret} {}({});\n", f.name, params.join(", ")));
+    }
+    out
 }
 
 fn c_cast(to: &str) -> &'static str {
@@ -820,7 +841,8 @@ impl Backend for CBackend {
             .iter()
             .map(|(n, t)| format!("{} {}", c_type(t), n))
             .collect();
-        format!("{} {}({}) {{\n", c_ret(&f.ret), f.name, params.join(", "))
+        let ret: String = if f.void { "void".to_string() } else { c_ret(&f.ret) };
+        format!("{} {}({}) {{\n", ret, f.name, params.join(", "))
     }
 
     fn fn_open(&self, _f: &Func, _body: &str) -> String {
@@ -829,6 +851,22 @@ impl Backend for CBackend {
 
     fn fn_close(&self) -> String {
         "  return 0;\n}\n\n".to_string()
+    }
+
+    fn fn_close_typed(&self, _ret: &str, void: bool) -> String {
+        if void {
+            "  return;\n}\n\n".to_string()
+        } else {
+            "  return 0;\n}\n\n".to_string()
+        }
+    }
+
+    fn str_cmp(&self, l: &str, r: &str, equal: bool) -> Option<String> {
+        Some(if equal {
+            format!("(strcmp({l}, {r}) == 0)")
+        } else {
+            format!("(strcmp({l}, {r}) != 0)")
+        })
     }
 
     fn label(&self, block: &str) -> String {
@@ -899,6 +937,48 @@ impl Backend for CBackend {
         vars.get(key).map(|t| is_string_type(t)).unwrap_or(false)
     }
 
+    fn atom_ty(&self, atom: &str, vars: &HashMap<String, String>) -> Option<String> {
+        let a = atom.trim();
+        if a.starts_with('%') || a.starts_with('$') {
+            let key = a.trim_start_matches('%').trim_start_matches('$').trim();
+            return vars.get(key).cloned();
+        }
+        if a.len() >= 2 && a.starts_with('"') && a.ends_with('"') {
+            return Some("string".to_string());
+        }
+        if a == "true" || a == "false" {
+            return Some("bool".to_string());
+        }
+        if a.contains('.') || a.contains('e') || a.contains('E') {
+            return Some("f64".to_string());
+        }
+        if a.parse::<i64>().is_ok() {
+            return Some("i64".to_string());
+        }
+        None
+    }
+
+    /// Modulo flottant : C n'a pas d'opérateur `%` sur les réels (contrairement
+    /// à l'interpréteur / JS), on passe par fmod(3) de math.h.
+    fn binop(
+        &self,
+        op: &str,
+        l: &str,
+        r: &str,
+        l_ty: Option<&str>,
+        r_ty: Option<&str>,
+    ) -> Option<String> {
+        if op == "REMAINDER" {
+            let is_f = |t: Option<&str>| {
+                matches!(t, Some("f64") | Some("float") | Some("double"))
+            };
+            if is_f(l_ty) || is_f(r_ty) {
+                return Some(format!("fmod((double)({l}), (double)({r}))"));
+            }
+        }
+        None
+    }
+
     fn concat(&self, l: &str, r: &str) -> String {
         format!("ml_concat({}, {})", l, r)
     }
@@ -922,8 +1002,18 @@ impl Backend for CBackend {
             }
             "sdl_quit" if self.sdl => Some("ml_sdl_quit()".to_string()),
             "len" => {
-                let a = self.atom(args.trim(), _vars);
-                Some(format!("(long long)(sizeof({}) / sizeof(({})[0]))", a, a))
+                let raw = args.trim();
+                let a = self.atom(raw, _vars);
+                let key = raw.trim_start_matches('%').trim_start_matches('$').trim();
+                let ty = _vars.get(key).cloned().unwrap_or_default();
+                let is_str = (raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"'))
+                    || ty == "string"
+                    || ty == "&string";
+                if is_str {
+                    Some(format!("(long long)strlen({a})"))
+                } else {
+                    Some(format!("(long long)(sizeof({a}) / sizeof(({a})[0]))"))
+                }
             }
             "pi" => Some("M_PI".to_string()),
             "format_hm" => Some(format!("format_hm({})", args.trim())),
@@ -2266,14 +2356,13 @@ fn max<T: Into<f64>, U: Into<f64>>(a: T, b: U) -> f64 {
             let key = a.trim_start_matches('%').trim_start_matches('$').trim();
             let a_ty = if a.starts_with('"') && a.ends_with('"') {
                 "string".to_string()
+            } else if a.parse::<i64>().is_ok() {
+                // littéral entier : jamais une variable/temp porteur du même nom
+                "i64".to_string()
+            } else if a.contains('.') {
+                "f64".to_string()
             } else {
-                vars.get(key).cloned().unwrap_or_else(|| {
-                    if a.contains('.') {
-                        "f64".to_string()
-                    } else {
-                        "i64".to_string()
-                    }
-                })
+                vars.get(key).cloned().unwrap_or_else(|| "i64".to_string())
             };
             let is_str = a_ty == "string" || (a.starts_with('"') && a.ends_with('"'));
             // coercition vers le type du paramètre (entier <-> flottant)
@@ -2864,6 +2953,14 @@ fn translate_expr(expr: &str, vars: &HashMap<String, String>, b: &dyn Backend) -
             }
             let l_ty = b.atom_ty(l_atom, vars);
             let r_ty = b.atom_ty(r_atom, vars);
+            if (op == "EQUAL" || op == "NOTEQUAL")
+                && b.is_str(l_atom, vars)
+                && b.is_str(r_atom, vars)
+            {
+                if let Some(s) = b.str_cmp(&l, &r, op == "EQUAL") {
+                    return s;
+                }
+            }
             if let Some(s) = b.binop(op, &l, &r, l_ty.as_deref(), r_ty.as_deref()) {
                 return s;
             }
@@ -3054,6 +3151,9 @@ pub fn emit(mir: &str, b: &dyn Backend) -> String {
     out.push_str(&b.prelude());
     out.push_str(&b.extra_prelude());
     out.push_str(&b.type_decls(&defs));
+    if matches!(b.name(), "c" | "game") {
+        out.push_str(&c_prototypes(&funcs));
+    }
     for f in &funcs {
         let blocks = split_blocks(&f.body);
         let (phi_map, _temps) = analyze_phis(&blocks);

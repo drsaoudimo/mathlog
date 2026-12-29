@@ -12,8 +12,9 @@ fn examples_dir() -> String {
 
 #[test]
 fn all_examples_match_across_backends() {
-    // corpus de parité : les 8 exemples cœur (les mini_* sont des fixtures
-    // d'autocompilation, hors du corpus de parité multi-backends)
+    // corpus de parité : les exemples cœur + les tests d'artefacts C
+    // (modulo flottant, longueur de chaîne, comparaison de chaînes,
+    // fonctions void) et les extras structs/enums/stdlib.
     let core = [
         "adhan",
         "arrays",
@@ -23,6 +24,8 @@ fn all_examples_match_across_backends() {
         "foreach",
         "for_loop",
         "hello",
+        "scicalc",
+        "strings",
         "structs",
         "enums",
     ];
@@ -51,7 +54,7 @@ fn all_examples_match_across_backends() {
 
         checked += 1;
     }
-    assert_eq!(checked, 10, "expected the 10 parity examples");
+    assert_eq!(checked, 12, "expected the 12 parity examples");
 }
 
 #[test]
