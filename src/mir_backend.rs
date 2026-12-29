@@ -127,8 +127,12 @@ pub fn analyze_phis(
                 Some((n, t)) => (n.trim().to_string(), t.trim().to_string()),
                 None => (lhs.to_string(), "f64".to_string()),
             };
+            // la ligne se termine par `];` : retirer le `;` AVANT le `]`, sinon
+            // le dernier prédécesseur devient `block1];` et sa copie de phi
+            // n'est jamais émise (variable lue non initialisée -> `a || b`
+            // faux, boucles infinies dans le JS généré).
             let phi = match expr.strip_prefix("phi [") {
-                Some(p) => p.trim_end_matches(']').trim(),
+                Some(p) => p.trim().trim_end_matches(';').trim().trim_end_matches(']').trim(),
                 None => continue,
             };
             temps.insert(name.clone());
