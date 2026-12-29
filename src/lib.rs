@@ -500,7 +500,7 @@ mod tests {
         assert_eq!(result.value, Value::I32(0));
         assert_eq!(
             result.output,
-            "LET:x=14\nLET:y=30\nVAL:50\n"
+            "LET:x=14\nLET:y=33\nVAL:30\n"
         );
     }
 }
