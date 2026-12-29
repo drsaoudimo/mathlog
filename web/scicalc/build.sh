@@ -38,10 +38,13 @@ if command -v node >/dev/null 2>&1; then
   node -e '
     var fs = require("fs");
     var src = fs.readFileSync(process.argv[1], "utf8");
-    var log = []; var origWrite = process.stdout.write.bind(process.stdout);
-    process.stdout.write = function (s) { log.push(s); return true; };
+    // NB: app.js defines globals such as `log`, `exp`, `pow` — keep our names distinct
+    var captured = []; var origWrite = process.stdout.write.bind(process.stdout);
+    process.stdout.write = function (s) { captured.push(s); return true; };
     (0, eval)(src);
     process.stdout.write = origWrite;
+    var demo = captured.join("");
+    if (demo.indexOf("2 + 3 * 4 =\n14\n") < 0) { console.error("FAIL main() demo output:\n" + demo); process.exit(1); }
     var env = env_set("", "x", "2 + 3 * 4");
     var checks = [
       ["2 + 3 * 4", 14], ["10 / 4", 2.5], ["2 ^ 10", 1024], ["sqrt(16) + 5!", 124],
