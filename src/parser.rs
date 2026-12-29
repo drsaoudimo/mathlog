@@ -19,13 +19,18 @@ pub fn parse_expression_source(source: &str) -> Result<Expr> {
 }
 
 pub struct Parser {
+    allow_struct_lit: bool,
     tokens: Vec<Token>,
     current: usize,
 }
 
 impl Parser {
     pub fn new(tokens: Vec<Token>) -> Self {
-        Self { tokens, current: 0 }
+        Self {
+            allow_struct_lit: true,
+            tokens,
+            current: 0,
+        }
     }
 
     pub fn parse_program(mut self) -> Result<Program> {
@@ -601,6 +606,16 @@ impl Parser {
                     index: Box::new(index),
                     span,
                 };
+            } else if self.consume(&TokenKind::Colon) && self.check(&TokenKind::Colon) {
+                // Enum variant construction: Shape::Circle(1.5) / Color.Red
+                self.advance(); // second ':'
+                let (field, field_span) = self.expect_identifier("variant name")?;
+                let span = expression.span().merge(field_span);
+                expression = Expr::Field {
+                    target: Box::new(expression),
+                    field,
+                    span,
+                };
             } else if self.consume(&TokenKind::Dot) {
                 let (field, field_span) = self.expect_identifier("field name")?;
                 let span = expression.span().merge(field_span);
@@ -620,7 +635,12 @@ impl Parser {
     /// share a type (checked by the type checker).
     fn parse_match_expression(&mut self) -> Result<Expr> {
         let match_token = self.advance(); // 'match'
+        // Le scrutinee ne peut pas être interprété comme un littéral de struct :
+        // sinon `match s { ... }` fond le `{` en champ de struct.
+        let saved_struct_lit = self.allow_struct_lit;
+        self.allow_struct_lit = false;
         let scrutinee = self.parse_expression()?;
+        self.allow_struct_lit = saved_struct_lit;
         self.expect(TokenKind::LeftBrace, "'{' after match scrutinee")?;
         let mut arms = Vec::new();
         if !self.check(&TokenKind::RightBrace) {
@@ -636,6 +656,10 @@ impl Parser {
                     span: arm_start.merge(body_span),
                 });
                 if self.consume(&TokenKind::Comma) {
+                    // virgule finale tolérée avant '}'
+                    if self.check(&TokenKind::RightBrace) {
+                        break;
+                    }
                     continue;
                 }
                 if self.check(&TokenKind::RightBrace) {
@@ -663,16 +687,32 @@ impl Parser {
                 Ok(Pattern::Wildcard { span: token.span })
             }
             TokenKind::Ident(name) => {
-                // `Type.Variant( bindings )?` or a bare binding (catch-all).
-                let is_variant = self.current + 1 < self.tokens.len()
-                    && matches!(&self.tokens[self.current + 1].kind, TokenKind::Dot);
-                if is_variant {
-                    let type_name = match &token.kind {
-                        TokenKind::Ident(n) => n.clone(),
-                        _ => unreachable!(),
-                    };
-                    self.advance(); // type name
-                    self.advance(); // '.'
+                    // `Type.Variant( bindings )?`, `Type::Variant( bindings )?`
+                    // ou une simple binding (catch-all).
+                    let next_is_dot = self
+                        .tokens
+                        .get(self.current + 1)
+                        .map(|t| t.kind.clone()) == Some(TokenKind::Dot);
+                    let next_is_double_colon = self.tokens.get(self.current + 1).map(|t| t.kind.clone())
+                        == Some(TokenKind::Colon)
+                        && self.tokens.get(self.current + 2).map(|t| t.kind.clone())
+                            == Some(TokenKind::Colon);
+                    let is_variant = next_is_dot || next_is_double_colon;
+                    if is_variant {
+                        let type_name = match &token.kind {
+                            TokenKind::Ident(n) => n.clone(),
+                            _ => unreachable!(),
+                        };
+                        self.advance(); // type name
+                        // `::` lexes as two ':' tokens; accept both spellings.
+                        if self.check(&TokenKind::Colon)
+                            && self.tokens.get(self.current + 1).map(|t| t.kind.clone()) == Some(TokenKind::Colon)
+                        {
+                            self.advance();
+                            self.advance();
+                        } else {
+                            self.advance(); // '.'
+                        }
                     let variant_token = self.advance();
                     let variant = match variant_token.kind {
                         TokenKind::Ident(v) => v,
@@ -746,7 +786,10 @@ impl Parser {
                 span,
             }),
             TokenKind::Ident(name) => {
-                if self.check(&TokenKind::LeftBrace) && self.struct_literal_body_follows() {
+                if self.allow_struct_lit
+                    && self.check(&TokenKind::LeftBrace)
+                    && self.struct_literal_body_follows()
+                {
                     // Struct literal: Point { x: 1, y: 2 }
                     self.advance(); // '{'
                     let mut fields = Vec::new();
