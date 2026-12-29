@@ -257,3 +257,30 @@ fn analyze_phis_handles_trailing_semicolon() {
     assert_eq!(map.get("block1").map(|v| v.len()), Some(1), "last predecessor lost: {map:?}");
     assert_eq!(map["block1"][0].2, "%2");
 }
+
+#[test]
+fn game_target_runs_sdl_headless() {
+    // La cible game compile du C/SDL2 réel (fenêtre + renderer) et exécute le
+    // programme ; en mode headless, SDL utilise le driver "dummy".
+    let mlc = env!("CARGO_BIN_EXE_mlc");
+    let example = format!("{}/examples/game.mlog", env!("CARGO_MANIFEST_DIR"));
+    let output = Command::new(mlc)
+        .arg("run")
+        .arg(&example)
+        .arg("--target")
+        .arg("game")
+        .env("MATHLOG_GAME_HEADLESS", "1")
+        .output()
+        .expect("run mlc --target game");
+    assert!(
+        output.status.success(),
+        "game target failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("frames:"), "missing frames output: {stdout}");
+    assert!(
+        stdout.trim_end().ends_with("120"),
+        "expected 120 frames, got: {stdout}"
+    );
+}

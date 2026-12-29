@@ -1,4 +1,7 @@
-use mathlog::mir_backend::{build_and_run_c, build_and_run_csharp, build_and_run_js, build_and_run_rs, emit_c, emit_csharp, emit_js, emit_rs};
+use mathlog::mir_backend::{
+    build_and_run_c, build_and_run_c_sdl, build_and_run_csharp, build_and_run_js,
+    build_and_run_rs, emit_c, emit_c_game, emit_csharp, emit_js, emit_rs,
+};
 use mathlog::{analyze_program, format_diagnostic, load_program, run_program};
 use std::env;
 use std::fs;
@@ -12,8 +15,8 @@ fn usage() {
          \x20 mlc check <file.mlog>              semantic/type check\n\
          \x20 mlc mir   <file.mlog>              print Mathlog IR\n\
          \x20 mlc run   <file.mlog>              execute with the bootstrap interpreter
-                  \x20 mlc run   <file.mlog> --target c|js|rust|wasm|web|csharp  compile and run
-                                   \x20 mlc build <file.mlog> --target c|js|rust|wasm|web|csharp [-o dir] [--run]
+                  \x20 mlc run   <file.mlog> --target c|js|rust|wasm|web|csharp|game  compile and run
+                                   \x20 mlc build <file.mlog> --target c|js|rust|wasm|web|csharp|game [-o dir] [--run]
          \x20                                       emit artifacts (and run with --run)\n\
          \x20 mlc --help"
     );
@@ -312,6 +315,17 @@ fn main() -> ExitCode {
                         return ExitCode::FAILURE;
                     }
                 }
+            } else if target == "game" {
+                match build_and_run_c_sdl(&emit_c_game(&mir)) {
+                    Ok(output) => {
+                        print!("{output}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(error) => {
+                        eprintln!("{error}");
+                        ExitCode::FAILURE
+                    }
+                }
             } else {
                 match run_c(&mir) {
                     Ok(output) => {
@@ -503,6 +517,52 @@ fn main() -> ExitCode {
                     }
                 }
                 println!("écrit : {dir}/Program.cs, ML.csproj et out/ML (cd {dir} && dotnet run)");
+                return ExitCode::SUCCESS;
+            }
+            if target == "game" {
+                let c = emit_c_game(&mir);
+                fs::write(Path::new(&dir).join("main.c"), &c).expect("write main.c");
+                let flags = Command::new("pkg-config")
+                    .args(["--cflags", "--libs", "sdl2"])
+                    .output()
+                    .expect("pkg-config sdl2");
+                if !flags.status.success() {
+                    eprintln!("error: SDL2 dev files missing (pkg-config sdl2)");
+                    return ExitCode::FAILURE;
+                }
+                let flags = String::from_utf8_lossy(&flags.stdout);
+                let ok = Command::new("sh")
+                    .arg("-c")
+                    .arg(format!(
+                        "gcc '{}' -o '{}' -lm {}",
+                        Path::new(&dir).join("main.c").display(),
+                        Path::new(&dir).join("app").display(),
+                        flags.trim()
+                    ))
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if !ok {
+                    eprintln!("error: gcc compile failed (SDL2)");
+                    return ExitCode::FAILURE;
+                }
+                if want_run {
+                    match Command::new(Path::new(&dir).join("app")).output() {
+                        Ok(output) => {
+                            print!(
+                                "{}{}",
+                                String::from_utf8_lossy(&output.stdout),
+                                String::from_utf8_lossy(&output.stderr)
+                            );
+                            return ExitCode::SUCCESS;
+                        }
+                        Err(error) => {
+                            eprintln!("error: {error}");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                }
+                println!("écrit : {dir}/main.c et {dir}/app (SDL2)");
                 return ExitCode::SUCCESS;
             }
             let c = emit_c(&mir);

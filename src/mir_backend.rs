@@ -6,6 +6,7 @@
 // Ajouter une cible (wasm / Java / C#) = implémenter le trait `Backend`.
 
 use std::collections::{HashMap, HashSet};
+use std::process::Command;
 
 pub struct Func {
     pub name: String,
@@ -450,6 +451,11 @@ pub trait Backend {
     fn name(&self) -> &'static str;
     /// Includes / helpers (une fois par programme).
     fn prelude(&self) -> String;
+    /// Helpers supplémentaires insérés juste après le prelude (ex. SDL pour la
+    /// cible game). Vide par défaut.
+    fn extra_prelude(&self) -> String {
+        String::new()
+    }
     /// Signature de fonction + `{`.
     fn fn_head(&self, f: &Func) -> String;
     /// Ce qui précède le premier label (var block, while/switch, déclaratifs...).
@@ -664,11 +670,95 @@ const OPS: &[(&str, &str)] = &[
     ("PLUS", "+"),
 ];
 
-pub struct CBackend;
+// SDL2 helpers for the `game` target (window, renderer, event loop, rects).
+// Plain C builds never see them (CBackend::extra_prelude is empty then).
+const SDL_HELPERS: &str = r#"
+#include <SDL2/SDL.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+static SDL_Window* ml_win = NULL;
+static SDL_Renderer* ml_ren = NULL;
+
+static bool ml_sdl_init(int w, int h, const char* title) {
+    if (SDL_Init(SDL_INIT_VIDEO) != 0) return false;
+    ml_win = SDL_CreateWindow(title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+                              w, h, SDL_WINDOW_SHOWN);
+    if (!ml_win) return false;
+    ml_ren = SDL_CreateRenderer(ml_win, -1,
+                               SDL_RENDERER_ACCELERATED | SDL_RENDERER_SOFTWARE);
+    return ml_ren != NULL;
+}
+
+static bool ml_sdl_loop(void) {
+    SDL_Event e;
+    while (SDL_PollEvent(&e)) {
+        if (e.type == SDL_QUIT) return false;
+        if (e.type == SDL_KEYDOWN && e.key.keysym.sym == SDLK_ESCAPE) return false;
+    }
+    return true;
+}
+
+static double ml_sdl_clear(double r, double g, double b) {
+    SDL_SetRenderDrawColor(ml_ren, (int)r, (int)g, (int)b, 255);
+    SDL_RenderClear(ml_ren);
+    return 0.0;
+}
+
+static double ml_sdl_rect(double x, double y, double w, double h,
+                        double r, double g, double b) {
+    SDL_SetRenderDrawColor(ml_ren, (int)r, (int)g, (int)b, 255);
+    SDL_Rect rc = { (int)x, (int)y, (int)w, (int)h };
+    SDL_RenderFillRect(ml_ren, &rc);
+    return 0.0;
+}
+
+static double ml_sdl_present(void) { SDL_RenderPresent(ml_ren); return 0.0; }
+static double ml_sdl_delay(int ms) { SDL_Delay(ms); return 0.0; }
+static double ml_sdl_quit(void) {
+    if (ml_ren) SDL_DestroyRenderer(ml_ren);
+    if (ml_win) SDL_DestroyWindow(ml_win);
+    ml_ren = NULL;
+    ml_win = NULL;
+    SDL_Quit();
+    return 0.0;
+}
+"#;
+
+pub struct CBackend {
+    pub sdl: bool,
+}
+
+impl CBackend {
+    pub fn new() -> Self {
+        CBackend { sdl: false }
+    }
+    pub fn sdl() -> Self {
+        CBackend { sdl: true }
+    }
+}
+
+impl Default for CBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn sdl_parts<'a>(args: &'a str, n: usize) -> Option<Vec<&'a str>> {
+    if n == 0 {
+        return if args.trim().is_empty() { Some(Vec::new()) } else { None };
+    }
+    let parts: Vec<&str> = args.split(", ").map(str::trim).collect();
+    if parts.len() == n { Some(parts) } else { None }
+}
 
 impl Backend for CBackend {
     fn name(&self) -> &'static str {
-        "c"
+        if self.sdl { "game" } else { "c" }
+    }
+
+    fn extra_prelude(&self) -> String {
+        if self.sdl { SDL_HELPERS.to_string() } else { String::new() }
     }
 
     fn prelude(&self) -> String {
@@ -815,6 +905,22 @@ impl Backend for CBackend {
 
     fn call(&self, name: &str, args: &str, _vars: &HashMap<String, String>) -> Option<String> {
         match name {
+            "sdl_init" if self.sdl => sdl_parts(args, 3)
+                .map(|p| format!("ml_sdl_init((int)({}), (int)({}), {})", p[0], p[1], p[2])),
+            "sdl_loop" if self.sdl => Some("ml_sdl_loop()".to_string()),
+            "sdl_clear" if self.sdl => sdl_parts(args, 3)
+                .map(|p| format!("ml_sdl_clear({}, {}, {})", p[0], p[1], p[2])),
+            "sdl_rect" if self.sdl => sdl_parts(args, 7).map(|p| {
+                format!(
+                    "ml_sdl_rect({}, {}, {}, {}, {}, {}, {})",
+                    p[0], p[1], p[2], p[3], p[4], p[5], p[6]
+                )
+            }),
+            "sdl_present" if self.sdl => Some("ml_sdl_present()".to_string()),
+            "sdl_delay" if self.sdl => {
+                sdl_parts(args, 1).map(|p| format!("ml_sdl_delay((int)({}))", p[0]))
+            }
+            "sdl_quit" if self.sdl => Some("ml_sdl_quit()".to_string()),
             "len" => {
                 let a = self.atom(args.trim(), _vars);
                 Some(format!("(long long)(sizeof({}) / sizeof(({})[0]))", a, a))
@@ -2776,17 +2882,179 @@ fn translate_expr(expr: &str, vars: &HashMap<String, String>, b: &dyn Backend) -
 // Émission complète
 // ---------------------------------------------------------------------------
 
+// --- MLG-06: emit the synthetic top-level scope (__module) instead of dropping it ---
+fn ml_module_has_content(body: &str) -> bool {
+    body.lines().any(|l| {
+        let t = l.trim();
+        !t.is_empty() && t != "return;" && t != "}" && !t.starts_with("block")
+    })
+}
+
+fn ml_module_is_straight(body: &str) -> bool {
+    !body.lines().any(|l| {
+        let t = l.trim();
+        t.starts_with("jump ") || t.starts_with("branch ")
+            || (t.starts_with("block") && t != "block0:") || t == "}"
+    })
+}
+
+// max %N in body, ignoring temps inside double quotes; 0 if none
+fn ml_max_temp(body: &str) -> usize {
+    let c: Vec<char> = body.chars().collect();
+    let mut i = 0;
+    let mut in_str = false;
+    let mut max = 0usize;
+    while i < c.len() {
+        match c[i] {
+            '"' => in_str = !in_str,
+            '%' if !in_str => {
+                let mut j = i + 1;
+                let mut val = 0usize;
+                let mut any = false;
+                while j < c.len() && c[j].is_ascii_digit() {
+                    val = val * 10 + (c[j] as usize - '0' as usize);
+                    j += 1;
+                    any = true;
+                }
+                if any {
+                    max = max.max(val);
+                    i = j;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    max
+}
+
+fn ml_renumber(body: &str, offset: usize) -> String {
+    let c: Vec<char> = body.chars().collect();
+    let mut out = String::with_capacity(body.len() + 16);
+    let mut i = 0;
+    let mut in_str = false;
+    while i < c.len() {
+        match c[i] {
+            '"' => { in_str = !in_str; out.push('"'); i += 1; }
+            '%' if !in_str => {
+                let mut j = i + 1;
+                let mut val = 0usize;
+                let mut any = false;
+                while j < c.len() && c[j].is_ascii_digit() {
+                    val = val * 10 + (c[j] as usize - '0' as usize);
+                    j += 1;
+                    any = true;
+                }
+                if any {
+                    out.push('%');
+                    out.push_str(&(val + offset).to_string());
+                    i = j;
+                    continue;
+                }
+                out.push('%');
+                i += 1;
+            }
+            ch => { out.push(ch); i += 1; }
+        }
+    }
+    out
+}
+
+fn ml_insert_after_block0(body: &str, stmts: &str) -> String {
+    if let Some(idx) = body.find("block0:") {
+        let rest = &body[idx..];
+        if let Some(nl) = rest.find('\n') {
+            let at = idx + nl + 1;
+            let mut out = String::new();
+            out.push_str(&body[..at]);
+            out.push_str(stmts);
+            out.push('\n');
+            out.push_str(&body[at..]);
+            return out;
+        }
+    }
+    let mut out = String::new();
+    out.push_str(stmts);
+    out.push('\n');
+    out.push_str(body);
+    out
+}
+
+// strip the function's closing brace (the MIR body string carries it)
+fn ml_strip_close(body: &str) -> String {
+    let mut s = body.trim().to_string();
+    if s.ends_with('}') {
+        s.pop();
+        s = s.trim_end().to_string();
+    }
+    s
+}
+
+fn ml_splice_into_main(funcs: &mut Vec<Func>, clean: &str) {
+    let Some(main) = funcs.iter_mut().find(|f| f.name == "main") else { return; };
+    let offset = ml_max_temp(&main.body) + 1;
+    let renumbered = ml_renumber(clean, offset);
+    let mut lines: Vec<&str> = renumbered.lines().collect();
+    if let Some(f) = lines.first() { if f.trim().starts_with("block") { lines.remove(0); } }
+    while let Some(l) = lines.last() {
+        let t = l.trim();
+        if t.is_empty() { lines.pop(); }
+        else if t == "return;" { lines.pop(); }
+        else { break; }
+    }
+    let stmts = lines.join("\n");
+    if !stmts.trim().is_empty() {
+        main.body = ml_insert_after_block0(&main.body, &stmts);
+    }
+}
+
+fn ml_replace_returns_zero(body: &str) -> String {
+    body.lines()
+        .map(|l| if l.trim() == "return;" { "  return 0;".to_string() } else { l.to_string() })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn ml_emit_module(funcs: &mut Vec<Func>) {
+    let Some(mid) = funcs.iter().position(|f| f.name == "__module") else { return; };
+    let mut mf = funcs.remove(mid);
+    // the body string carries the function's closing "}" — strip it for analysis/extraction
+    let clean = ml_strip_close(&mf.body);
+    if !ml_module_has_content(&clean) {
+        return; // empty top-level scope: nothing to emit (previous behaviour)
+    }
+    let has_main = funcs.iter().any(|f| f.name == "main");
+    if has_main {
+        if ml_module_is_straight(&clean) {
+            ml_splice_into_main(funcs, &clean); // mf dropped (inlined into main)
+        } else {
+            mf.name = "__ml_module_init".to_string();
+            funcs.push(mf);
+            if let Some(main) = funcs.iter_mut().find(|f| f.name == "main") {
+                ml_insert_after_block0(&mut main.body, "%0: nil = call __ml_module_init();");
+            }
+        }
+    } else {
+        // no explicit main: the top-level scope IS the entry (int main, exit 0)
+        mf.name = "main".to_string();
+        mf.void = false;
+        mf.ret = "i32".to_string();
+        mf.body = ml_replace_returns_zero(&mf.body); // original body (with "}"), returns -> 0
+        funcs.push(mf);
+    }
+}
+
 pub fn emit(mir: &str, b: &dyn Backend) -> String {
-    let funcs = parse_functions(mir);
+    let mut funcs = parse_functions(mir);
+    ml_emit_module(&mut funcs);
     let defs = parse_type_defs(mir);
     let void_fns: HashSet<String> = funcs.iter().filter(|f| f.void).map(|f| f.name.clone()).collect();
     let mut out = String::new();
     out.push_str(&b.prelude());
+    out.push_str(&b.extra_prelude());
     out.push_str(&b.type_decls(&defs));
     for f in &funcs {
-        if f.name == "__module" {
-            continue;
-        }
         let blocks = split_blocks(&f.body);
         let (phi_map, _temps) = analyze_phis(&blocks);
         let mut vars: HashMap<String, String> = f
@@ -3066,7 +3334,12 @@ pub fn emit(mir: &str, b: &dyn Backend) -> String {
 }
 
 pub fn emit_c(mir: &str) -> String {
-    emit(mir, &CBackend)
+    emit(mir, &CBackend::new())
+}
+
+/// MIR -> C/SDL2 (cible `game` : fenêtre, renderer, boucle d'événements).
+pub fn emit_c_game(mir: &str) -> String {
+    emit(mir, &CBackend::sdl())
 }
 
 pub fn emit_js(mir: &str) -> String {
@@ -3102,6 +3375,48 @@ pub fn build_and_run_c(c_source: &str) -> Result<String, String> {
     let out = std::process::Command::new(&bin_path)
         .output()
         .map_err(|e| e.to_string())?;
+    Ok(format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    ))
+}
+
+pub fn build_and_run_c_sdl(c_source: &str) -> Result<String, String> {
+    let dir = std::env::temp_dir();
+    let tag = unique_tag();
+    let c_path = dir.join(format!("ml_game_test_{tag}.c"));
+    let bin_path = dir.join(format!("ml_game_test_{tag}"));
+    std::fs::write(&c_path, c_source).map_err(|e| e.to_string())?;
+    let flags = Command::new("pkg-config")
+        .args(["--cflags", "--libs", "sdl2"])
+        .output()
+        .map_err(|e| format!("pkg-config failed: {e}"))?;
+    if !flags.status.success() {
+        return Err("SDL2 dev files missing (pkg-config sdl2)".into());
+    }
+    let flags = String::from_utf8_lossy(&flags.stdout);
+    let status = Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "gcc '{}' -o '{}' -lm {}",
+            c_path.display(),
+            bin_path.display(),
+            flags.trim()
+        ))
+        .status()
+        .map_err(|e| format!("gcc failed: {e}"))?;
+    if !status.success() {
+        return Err("gcc compile failed (SDL2)".into());
+    }
+    let out = {
+        let mut run = Command::new(&bin_path);
+        if std::env::var_os("MATHLOG_GAME_HEADLESS").is_some() {
+            run.env("SDL_VIDEODRIVER", "dummy");
+        }
+        run.output()
+    }
+    .map_err(|e| e.to_string())?;
     Ok(format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),

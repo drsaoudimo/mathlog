@@ -878,6 +878,64 @@ impl TypeChecker<'_> {
                 }
                 Ok(ValueType::Bool)
             }
+            "sdl_init" => {
+                if arg_types.len() != 3 {
+                    return Err(MathlogError::at(
+                        "'sdl_init' expects (i64, i64, string)",
+                        *span,
+                    ));
+                }
+                ensure_convertible(&arg_types[0], &ValueType::I64)
+                    .map_err(|error| error.located(*span))?;
+                ensure_convertible(&arg_types[1], &ValueType::I64)
+                    .map_err(|error| error.located(*span))?;
+                if arg_types[2] != ValueType::String {
+                    return Err(MathlogError::at(
+                        "'sdl_init' expects string as third argument".to_string(),
+                        *span,
+                    ));
+                }
+                Ok(ValueType::Bool)
+            }
+            "sdl_loop" => {
+                if !arg_types.is_empty() {
+                    return Err(MathlogError::at("'sdl_loop' takes no arguments", *span));
+                }
+                Ok(ValueType::Bool)
+            }
+            "sdl_clear" | "sdl_rect" => {
+                let expected = if name == "sdl_clear" { 3 } else { 7 };
+                if arg_types.len() != expected {
+                    return Err(MathlogError::at(
+                        format!("'{name}' expects {expected} arguments"), *span,
+                    ));
+                }
+                for argument in &arg_types {
+                    ensure_convertible(argument, &ValueType::F64)
+                        .map_err(|error| error.located(*span))?;
+                }
+                Ok(ValueType::Nil)
+            }
+            "sdl_delay" => {
+                if arg_types.len() != 1 {
+                    return Err(MathlogError::at(
+                        "'sdl_delay' expects exactly one argument",
+                        *span,
+                    ));
+                }
+                ensure_convertible(&arg_types[0], &ValueType::I64)
+                    .map_err(|error| error.located(*span))?;
+                Ok(ValueType::Nil)
+            }
+            "sdl_present" | "sdl_quit" => {
+                if !arg_types.is_empty() {
+                    return Err(MathlogError::at(
+                        format!("'{name}' takes no arguments"),
+                        *span,
+                    ));
+                }
+                Ok(ValueType::Nil)
+            }
             _ => {
                 let signature = self.semantic.functions.get(name).cloned().ok_or_else(|| {
                     MathlogError::at(format!("undefined function '{name}'"), *span)

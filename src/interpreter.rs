@@ -809,6 +809,10 @@ impl Interpreter {
                     )),
                 }
             }
+            "sdl_init" | "sdl_loop" | "sdl_clear" | "sdl_rect" | "sdl_present" | "sdl_delay" | "sdl_quit" => Err(MathlogError::at(
+                        "SDL game builtins require `--target game` (the bootstrap interpreter has no SDL)".to_string(),
+                        *span,
+                    )),
             _ => self.call_function(name, values),
         }
     }

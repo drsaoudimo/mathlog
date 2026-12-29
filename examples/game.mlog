@@ -1,0 +1,49 @@
+module main;
+
+// ---------------------------------------------------------------
+// SDL2 game target demo: a square bouncing in a 640x480 window.
+//   mlc run examples/game.mlog --target game
+//   mlc build examples/game.mlog --target game -o build/game --run
+// Requires SDL2 development files (pkg-config sdl2).
+// ---------------------------------------------------------------
+
+fn main() -> i32 {
+    let mut running: bool = true;
+    let mut frame: i64 = 0;
+    let mut x: f64 = 40.0;
+    let mut y: f64 = 30.0;
+    let mut dx: f64 = 2.5;
+    let mut dy: f64 = 1.75;
+
+    if sdl_init(640, 480, "Mathlog game") == false {
+        print("SDL2 init failed");
+        return 1;
+    }
+
+    while running {
+        if sdl_loop() == false {
+            running = false;
+        }
+        x = x + dx;
+        y = y + dy;
+        if x < 0.0 || x > 600.0 {
+            dx = -dx;
+        }
+        if y < 0.0 || y > 440.0 {
+            dy = -dy;
+        }
+        sdl_clear(18.0, 18.0, 24.0);
+        sdl_rect(x, y, 40.0, 40.0, 240.0, 180.0, 80.0);
+        sdl_present();
+        sdl_delay(16);
+        frame = frame + 1;
+        if frame >= 120 {
+            running = false;
+        }
+    }
+
+    sdl_quit();
+    print("frames: ");
+    print(frame);
+    return 0;
+}

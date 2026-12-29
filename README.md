@@ -90,6 +90,15 @@ cargo run --bin mlrepl
 `src/bin/mlc.rs`. الاختبارات: `cargo test` يقارن مخرجات C# بلالمفسّر على
 النماذج الـ13 (يُتخطى إذا لم يوجد SDK .NET).
 
+- `game` — C/SDL2 حقيقي (نافذة، renderer، حلقة أحداث، مستطيلات)؛ يحتاج ملفات
+  تطوير SDL2 (`pkg-config sdl2`). مثال:
+  ```
+  mlc run examples/game.mlog --target game
+  mlc build examples/game.mlog --target game -o build/game --run
+  ```
+  يخرج بعد 120 إطاراً وطابع `frames: 120`، ويعمل مع `SDL_VIDEODRIVER=dummy`
+  للاختبار بدون شاشة. الاختبار: `game_target_runs_sdl_headless`.
+
 ## الدلالات الأولية
 
 - Literal العدد الصحيح غير المصرح بنوعه يكون `i32` عندما fits، وإلا `i64`.
