@@ -96,21 +96,41 @@ fn js_json_string(value: &str) -> String {
     out
 }
 
-fn wasm_app_js(source: &str) -> String {
+/// Encodage base64 sans dépendance : le widget wasm devient auto-porteur
+/// (index.html + app.js, ouvrable depuis file:// sans fetch/CORS).
+fn base64_encode(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(T[(n >> 18) as usize % 64] as char);
+        out.push(T[(n >> 12) as usize % 64] as char);
+        out.push(if chunk.len() > 1 { T[(n >> 6) as usize % 64] as char } else { '=' });
+        out.push(if chunk.len() > 2 { T[n as usize % 64] as char } else { '=' });
+    }
+    out
+}
+
+/// Comme `wasm_app_js`, mais avec le wasm embarqué (base64) au lieu d'un fetch.
+fn wasm_app_js_embedded(source: &str, wasm_b64: &str) -> String {
     format!(
         "const SOURCE = {};\n\
-         const bytes = await (await fetch('mathlog.wasm')).arrayBuffer();\n\
-         const {{ instance }} = await WebAssembly.instantiate(bytes, {{}});\n\
-         const ex = instance.exports;\n\
-         const cap = 1 << 20;\n\
-         const inPtr = ex.ml_alloc(SOURCE.length + 1);\n\
-         new Uint8Array(ex.memory.buffer, inPtr, SOURCE.length).set(new TextEncoder().encode(SOURCE));\n\
-         const outPtr = ex.ml_alloc(cap);\n\
-         const n = ex.ml_run(inPtr, SOURCE.length, outPtr, cap);\n\
-         document.getElementById('out').textContent = n >= 0\n\
-             ? new TextDecoder().decode(new Uint8Array(ex.memory.buffer, outPtr, n))\n\
+         const bytes = Uint8Array.from(atob({}), c => c.charCodeAt(0));\n\
+         const {{ instance }} = await WebAssembly.instantiate(bytes, {{}});\n\x20
+         const ex = instance.exports;\n\x20
+         const cap = 1 << 20;\n\x20
+         const inPtr = ex.ml_alloc(SOURCE.length + 1);\n\x20
+         new Uint8Array(ex.memory.buffer, inPtr, SOURCE.length).set(new TextEncoder().encode(SOURCE));\n\x20
+         const outPtr = ex.ml_alloc(cap);\n\x20
+         const n = ex.ml_run(inPtr, SOURCE.length, outPtr, cap);\n\x20
+         document.getElementById('out').textContent = n >= 0\n\x20
+             ? new TextDecoder().decode(new Uint8Array(ex.memory.buffer, outPtr, n))\n\x20
              : 'error: output buffer too small';\n",
-        js_json_string(source)
+        js_json_string(source),
+        js_json_string(wasm_b64)
     )
 }
 
@@ -397,13 +417,18 @@ fn main() -> ExitCode {
                         return ExitCode::FAILURE;
                     }
                 };
-                fs::write(Path::new(&dir).join("app.js"), wasm_app_js(&source))
-                    .expect("write app.js");
+                let wasm_bytes = fs::read(&wasm).expect("read mathlog.wasm");
+                let b64 = base64_encode(&wasm_bytes);
+                let js = wasm_app_js_embedded(&source, &b64);
+                fs::write(Path::new(&dir).join("app.js"), &js).expect("write app.js");
+                // le module est INLINÉ dans index.html : un <script type="module">
+                // externe est bloqué par CORS sur file://, l'inline ne l'est pas.
+                let inline = js.replace("</script", "<\\/script");
                 let html = format!(
                     "<!doctype html>\n<meta charset=\"utf-8\">\n<title>Mathlog — {}</title>\n\
-                     <style>body{{font-family:system-ui;margin:2rem}}pre{{background:#111;color:#eee;\n\
-                     padding:1rem;border-radius:8px;min-height:12rem;white-space:pre-wrap}}</style>\n\
-                     <h1>Mathlog</h1>\n<pre id=\"out\"></pre>\n<script type=\"module\" src=\"app.js\"></script>\n",
+                      <style>body{{font-family:system-ui;margin:2rem}}pre{{background:#111;color:#eee;\n\
+                      padding:1rem;border-radius:8px;min-height:12rem;white-space:pre-wrap}}</style>\n\
+                      <h1>Mathlog</h1>\n<pre id=\"out\"></pre>\n<script type=\"module\">\n{inline}\n</script>\n",
                     trim_ext(&path)
                 );
                 fs::write(Path::new(&dir).join("index.html"), html).expect("write index.html");

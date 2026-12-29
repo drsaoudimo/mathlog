@@ -140,7 +140,8 @@ pub fn run_program(program: &Program) -> Result<RunResult> {
 }
 
 /// Stack reserved for the interpreter thread (virtual memory; only touched
-/// pages are committed).
+/// pages are committed). Ignoré sur wasm32 (pas de thread).
+#[cfg(not(target_arch = "wasm32"))]
 const INTERPRETER_STACK_BYTES: usize = 512 * 1024 * 1024;
 
 /// Render the MIR of a source file (front end only, no execution).

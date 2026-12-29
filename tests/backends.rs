@@ -137,6 +137,59 @@ fn web_target_produces_self_contained_page() {
 }
 
 #[test]
+fn wasm_target_produces_self_contained_page() {
+    // Le backend wasm embarque le module en base64 et le script en inline dans
+    // index.html : la page fonctionne depuis file:// (pas de fetch/CORS).
+    let installed = Command::new("rustup")
+        .args(["target", "list", "--installed"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains("wasm32-unknown-unknown"))
+        .unwrap_or(false);
+    if !installed {
+        return; // cible wasm non installée : on ne vérifie pas
+    }
+    let dir = std::env::temp_dir().join("mllog_wasm_target");
+    let _ = std::fs::remove_dir_all(&dir);
+    let status = Command::new(env!("CARGO_BIN_EXE_mlc"))
+        .args([
+            "build",
+            &format!("{}/hello.mlog", examples_dir()),
+            "--target",
+            "wasm",
+            "-o",
+            dir.to_str().unwrap(),
+        ])
+        .status()
+        .expect("run mlc build --target wasm");
+    assert!(status.success(), "mlc build --target wasm failed");
+    let html = std::fs::read_to_string(dir.join("index.html")).expect("index.html");
+    assert!(html.contains("<script type=\"module\">"), "module inline missing");
+    assert!(html.contains("WebAssembly.instantiate"), "wasm loader missing");
+
+    let probe = Command::new("chromium")
+        .args([
+            "--headless",
+            "--no-sandbox",
+            "--disable-gpu",
+            "--virtual-time-budget=5000",
+            "--dump-dom",
+            &format!("file://{}", dir.join("index.html").display()),
+        ])
+        .output();
+    match probe {
+        Ok(out) if out.status.success() => {
+            let dom = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                dom.contains("267.75"),
+                "the wasm page did not render its output in #out:\n{dom}"
+            );
+        }
+        Ok(_) => { /* navigateur absent/en échec ici : on ne vérifie pas */ }
+        Err(_) => { /* pas de navigateur : on ne vérifie pas */ }
+    }
+}
+
+#[test]
 fn audit_regressions_match_across_backends() {
     // points 1, 7, 8, 10 du rapport d'audit : même sortie partout
     let src = "fn main() -> i32 { \
