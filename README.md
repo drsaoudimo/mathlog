@@ -82,14 +82,35 @@ cargo run --bin mlrepl
 - `Type` مملوك (`Clone`) وليس `Copy` ليصبح قادراً على تمثيل Arrays وGenerics
   المستقبلية؛ جدول `TypeId` Interning يبقى تحسيناً لاحقاً عند حدود MIR.
 
+## القوابم (multi-target) — المرحلة 2
+
+مجرى واحد (MIR) وقاعدة إخراج مشتركة في `src/mir_backend.rs` (trait `Backend`)
+تنتج الآن قابمين مختبرين:
+
+- `c`: C → gcc → executable (Linux/macOS، وWindows عبر MinGW).
+- `js`: JavaScript → Node أو متصفح (يُنتج `app.js` + `index.html`).
+
+```sh
+cargo run --bin mlc -- run examples/adhan.mlog --target c
+cargo run --bin mlc -- run examples/adhan.mlog --target js
+cargo run --bin mlc -- build examples/adhan.mlog --target js -o build/adhan --run
+cargo run --bin mljs -- build examples/hello.mlog -o build/hello-web
+```
+
+- `mlc run` بلا `--target` يبقى على المفسّر (bootstrap).
+- `tests/backends.rs` يُجبر كل مثال في `examples/` على إنتاج الخروج نفسه
+  في الثلاثة (مفسّر / C / JS) — أي انحراف في قابم يفشل الاختبار.
+- إضافة قابم جديد (Kotlin/Android، C#/Windows، raylib) = تطبيق `Backend`
+  فقط: نوع الإخراج، التعليمة، الحالة العامة، phi، والجداول. لا يتغيّر المترجم.
+
 ## ما لم يُنفّذ بعد
 
-LLVM Backend كامل، Native executables مكتملة (يوجد `mlnative` تجريبي فقط)،
-Self-hosting، Ownership/Borrow Checker الكامل، Async، Macros، FFI،
-AI/Game runtimes، LSP، Debugger وDWARF ما زالت خارج هذه البداية.
-نظام الوحدات متعددة الملفات و`use` غير منفّذين بعد (إعلان `module name;` يُحلَّل
-اسمياً فقط). لم يكتمل بعد optimizer أو lowering إلى LLVM، ولا توجد Benchmark
-تثبت أي تحسين لأداء A1. تجميع عدة أخطاء في Diagnostic واحد لا يزال لاحقاً.
+LLVM Backend، Self-hosting الكامل (توجد نماذج أولية فقط في `examples/mini_*.mlog`)،
+Ownership/Borrow Checker الكامل، تخزين Struct/Enum/Match في MIR (المفسّر يدعمهما)،
+Generics، Async، Macros، FFI، AI/Game runtimes، LSP، Debugger وDWARF ما زالت خارج
+هذه البداية. نظام الوحدات متعددة الملفات ما زال بدائياً (`use "path";` يضمّ الملف
+نصياً، وإعلان `module name;` يُحلَّل اسمياً فقط). لم يكتمل optimizer ولا lowering
+إلى LLVM. تجميع عدة أخطاء في Diagnostic واحد لا يزال لاحقاً.
 
 ## A1 reference policy
 
