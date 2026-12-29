@@ -424,13 +424,14 @@ fn find_op(expr: &str, op: &str) -> Option<usize> {
 
 /// Opérateurs MIR, du plus long au plus court (NOTEQUAL ne doit pas être
 /// coupé en NOT + EQUAL).
-const OPS: [(&str, &str); 13] = [
+const OPS: [(&str, &str); 14] = [
     ("MULTIPLY", "*"),
     ("DIVIDE", "/"),
     ("REMAINDER", "%"),
     ("SUBTRACT", "-"),
     ("ADD", "+"),
     ("LESSEQUAL", "<="),
+    ("GREATEREQUAL", ">="),
     ("LESS", "<"),
     ("GREATER", ">"),
     ("NOTEQUAL", "!="),
@@ -1040,7 +1041,7 @@ fn infer_type(expr: &str, types: &HashMap<String, String>) -> String {
         };
     }
     for op in [
-        "LESS_EQUAL", "GREATER_EQUAL", "NOTEQUAL", "EQUAL", "LESS", "GREATER",
+        "LESSEQUAL", "GREATEREQUAL", "NOTEQUAL", "EQUAL", "LESS", "GREATER",
     ] {
         if let Some(i) = find_op(e, op) {
             let before = e[..i].chars().next_back().unwrap_or(' ');

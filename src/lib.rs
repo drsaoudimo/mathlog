@@ -545,6 +545,18 @@ true
     }
 
     #[test]
+    fn backends_translate_greater_equal_and_string_builtins() {
+        let source = "fn ge(a: i64, b: i64) -> bool { return a >= b; }\n\
+                      fn main() -> i32 { print(ge(2, 1)); print(char_at(\"hey\", 1)); return 0; }";
+        let mir = mir_of_source(source).unwrap();
+        for js in [mir_backend::emit_js(&mir), mir_backend::emit_c(&mir), mir_backend::emit_rs(&mir)] {
+            assert!(js.contains(">="), "missing >= in:\n{js}");
+            assert!(!js.contains("GREATEREQUAL"), "untranslated op in:\n{js}");
+            assert!(js.contains("char_at("), "missing char_at in:\n{js}");
+        }
+    }
+
+    #[test]
     fn scicalc_lowers_to_mir_for_web_backend() {
         // the web page is produced by the JS backend from this MIR
         let source = std::fs::read_to_string("examples/scicalc.mlog").unwrap();
