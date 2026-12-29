@@ -556,15 +556,34 @@ fn mini_eval_and_parser_match_c_and_js() {
 
 /// Exécute une commande en bornant le temps : sans ça, un backend qui
 /// bloque (fenêtre GUI, attente de build) ferait déraper la suite de tests.
+/// Les pipes sont drainées par un thread pour ne pas bloquer sur la
+/// capacité du pipe, et l'enfant est tué si le délai expire.
 fn run_with_timeout(cmd: &mut Command, secs: u64) -> std::io::Result<std::process::Output> {
+    use std::io::Read;
+
+    // `spawn` hérite des flux par défaut : il faut les pipe pour collecter
+    // la sortie (sinon le voit comme vide, comme `output()` le fait).
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
     let mut child = cmd.spawn()?;
+    let mut out = child.stdout.take().expect("stdout");
+    let mut err = child.stderr.take().expect("stderr");
+    let reader = std::thread::spawn(move || {
+        let mut o = String::new();
+        let mut e = String::new();
+        let _ = out.read_to_string(&mut o);
+        let _ = err.read_to_string(&mut e);
+        (o, e)
+    });
+
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
-    loop {
+    let status = loop {
         match child.try_wait()? {
-            Some(_) => return child.wait_with_output(),
+            Some(status) => break status,
             None if std::time::Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = reader.join();
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     format!("délai de {secs}s dépassé"),
@@ -572,7 +591,14 @@ fn run_with_timeout(cmd: &mut Command, secs: u64) -> std::io::Result<std::proces
             }
             None => std::thread::sleep(std::time::Duration::from_millis(50)),
         }
-    }
+    };
+
+    let (o, e) = reader.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout: o.into_bytes(),
+        stderr: e.into_bytes(),
+    })
 }
 
 #[test]
@@ -602,10 +628,13 @@ fn windows_run_executes_console_parity() {
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert_eq!(stdout.trim(), expected.trim(), "sortie C# WinForms/console divergente");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    // stdout = sortie du programme uniquement (pas de bruit de build) ;
+    // les diagnostics de mlc vont sur stderr.
+    assert_eq!(stdout.trim(), expected.trim(), "sortie C# divergente");
     assert!(
-        stdout.contains("[windows]"),
-        "note de contexte (projet WinForms) manquante : {stdout}"
+        stderr.contains("[windows]"),
+        "note de contexte (projet WinForms) manquante sur stderr : {stderr}"
     );
 }
 
@@ -631,9 +660,14 @@ fn gui_run_returns_without_blocking_and_dump_matches() {
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stdout.contains("fenêtre X11"),
-        "message de fenêtre manquant : {stdout}"
+        stderr.contains("fenêtre X11"),
+        "message de fenêtre manquant sur stderr : {stderr}"
+    );
+    assert!(
+        !stdout.contains("fenêtre X11"),
+        "le message de statut ne doit pas polluer stdout"
     );
 
     // ML_GUI_DUMP=1 : la sortie texte doit être identique à l'interpréteur.
@@ -654,4 +688,42 @@ fn gui_run_returns_without_blocking_and_dump_matches() {
         expected,
         "sortie texte GUI divergente de l'interpréteur"
     );
+}
+
+#[test]
+fn gui_x11_matches_interpreter() {
+    for name in ["hello", "factorial", "arrays", "for_loop", "first_app", "foreach", "capabilities", "adhan"] {
+        let path = format!("{}/{}.mlog", examples_dir(), name);
+        let src = std::fs::read_to_string(&path).expect("read example");
+        let expected = mathlog::run_source(&src)
+            .unwrap_or_else(|e| panic!("{name}: interpreter: {e}"))
+            .output;
+        let mir = mathlog::mir_of_source(&src).expect("MIR");
+        let gui = mathlog::mir_backend::build_and_run_gui(&mathlog::mir_backend::emit_c_gui(&mir))
+            .unwrap_or_else(|e| panic!("{name}: GUI backend: {e}"));
+        assert_eq!(expected, gui, "{name}: X11 GUI backend differs");
+    }
+}
+
+#[test]
+fn gui_generated_c_has_x11_hook_and_exit_hook() {
+    let mir = mathlog::mir_of_source("fn main() -> i32 { print(1 + 2); return 0; }").expect("MIR");
+    let c = mathlog::mir_backend::emit_c_gui(&mir);
+    assert!(c.contains("#include <X11/Xlib.h>"), "missing X11 include");
+    assert!(c.contains("atexit(ml_gui_show)"), "missing exit hook");
+    assert!(c.contains("#define printf ml_gui_printf"), "missing print redirection");
+    // le dump (sans fenêtre) doit afficher le résultat
+    let out = mathlog::mir_backend::build_and_run_gui(&c).expect("run gui");
+    assert_eq!(out, "3\n");
+}
+
+#[test]
+fn unknown_target_is_rejected() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_mlc"))
+        .args(["build", &format!("{}/hello.mlog", examples_dir()), "--target", "bogus"])
+        .output()
+        .expect("run mlc");
+    assert!(!out.status.success(), "unknown target must fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("unknown target"), "stderr: {stderr}");
 }
