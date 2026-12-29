@@ -553,3 +553,105 @@ fn mini_eval_and_parser_match_c_and_js() {
         }
     }
 }
+
+/// Exécute une commande en bornant le temps : sans ça, un backend qui
+/// bloque (fenêtre GUI, attente de build) ferait déraper la suite de tests.
+fn run_with_timeout(cmd: &mut Command, secs: u64) -> std::io::Result<std::process::Output> {
+    let mut child = cmd.spawn()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    loop {
+        match child.try_wait()? {
+            Some(_) => return child.wait_with_output(),
+            None if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("délai de {secs}s dépassé"),
+                ));
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(50)),
+        }
+    }
+}
+
+#[test]
+fn windows_run_executes_console_parity() {
+    if mathlog::mir_backend::dotnet_command().is_none() {
+        eprintln!("dotnet absent : test ignoré");
+        return;
+    }
+    let mlc = env!("CARGO_BIN_EXE_mlc");
+    let example = format!("{}/examples/hello.mlog", env!("CARGO_MANIFEST_DIR"));
+    let interp = Command::new(mlc).arg("run").arg(&example).output().expect("interp");
+    assert!(interp.status.success(), "interpréteur: hello");
+    let expected = String::from_utf8_lossy(&interp.stdout).to_string();
+
+    // `run --target windows` doit exécuter (pas seulement construire) :
+    // sous Linux, la sortie console C# prouve la parité, et le projet
+    // WinForms reste livré pour Windows.
+    let mut cmd = Command::new(mlc);
+    cmd.arg("run")
+        .arg(&example)
+        .arg("--target")
+        .arg("windows");
+    let out = run_with_timeout(&mut cmd, 240).expect("windows run ne doit jamais bloquer");
+    assert!(
+        out.status.success(),
+        "windows run a échoué : {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(stdout.trim(), expected.trim(), "sortie C# WinForms/console divergente");
+    assert!(
+        stdout.contains("[windows]"),
+        "note de contexte (projet WinForms) manquante : {stdout}"
+    );
+}
+
+#[test]
+fn gui_run_returns_without_blocking_and_dump_matches() {
+    if std::env::var_os("DISPLAY").is_none() {
+        eprintln!("DISPLAY absent : test ignoré (fenêtre X11)");
+        return;
+    }
+    let mlc = env!("CARGO_BIN_EXE_mlc");
+    let example = format!("{}/examples/hello.mlog", env!("CARGO_MANIFEST_DIR"));
+    let interp = Command::new(mlc).arg("run").arg(&example).output().expect("interp");
+    assert!(interp.status.success(), "interpréteur: hello");
+    let expected = String::from_utf8_lossy(&interp.stdout).to_string();
+
+    // Sans --wait : `run` doit rendre la main au lieu de bloquer indéfiniment.
+    let mut cmd = Command::new(mlc);
+    cmd.arg("run").arg(&example).arg("--target").arg("gui");
+    let out = run_with_timeout(&mut cmd, 30).expect("gui ne doit pas bloquer `run`");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("fenêtre X11"),
+        "message de fenêtre manquant : {stdout}"
+    );
+
+    // ML_GUI_DUMP=1 : la sortie texte doit être identique à l'interpréteur.
+    let mut cmd = Command::new(mlc);
+    cmd.arg("run")
+        .arg(&example)
+        .arg("--target")
+        .arg("gui")
+        .env("ML_GUI_DUMP", "1");
+    let out = run_with_timeout(&mut cmd, 60).expect("gui dump");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        expected,
+        "sortie texte GUI divergente de l'interpréteur"
+    );
+}
