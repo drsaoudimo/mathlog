@@ -473,6 +473,9 @@ mod tests {
         assert!(lex("1e+").is_err());
         assert!(lex("\"unterminated").is_err());
         assert!(lex("\"bad\\q\"").is_err());
-        assert!(lex("9223372036854775808").is_err());
+        // 2^63 est accepté comme i64::MIN (utile pour -9223372036854775808) ;
+        // au-delà de i64, c'est bien une erreur.
+        assert!(lex("9223372036854775808").is_ok());
+        assert!(lex("9223372036854775809").is_err());
     }
 }

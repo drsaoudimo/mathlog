@@ -109,21 +109,34 @@ pub fn run_program(program: &Program) -> Result<RunResult> {
     // `interpreter::MAX_CALL_DEPTH`) recursion is reported as a Mathlog error
     // instead of overflowing the native stack.
     let program = program.clone();
-    let handle = std::thread::Builder::new()
-        .name("mathlog-interpreter".into())
-        .stack_size(INTERPRETER_STACK_BYTES)
-        .spawn(move || -> Result<RunResult> {
-            let mut interpreter = Interpreter::new();
-            let value = interpreter.execute_program(&program)?;
-            Ok(RunResult {
-                value,
-                output: interpreter.take_output(),
+    #[cfg(target_arch = "wasm32")]
+    {
+        // pas de threads sur wasm32 : exécution directe
+        let mut interpreter = Interpreter::new();
+        let value = interpreter.execute_program(&program)?;
+        return Ok(RunResult {
+            value,
+            output: interpreter.take_output(),
+        });
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let handle = std::thread::Builder::new()
+            .name("mathlog-interpreter".into())
+            .stack_size(INTERPRETER_STACK_BYTES)
+            .spawn(move || -> Result<RunResult> {
+                let mut interpreter = Interpreter::new();
+                let value = interpreter.execute_program(&program)?;
+                Ok(RunResult {
+                    value,
+                    output: interpreter.take_output(),
+                })
             })
-        })
-        .map_err(|e| MathlogError::new(format!("cannot start interpreter thread: {e}")))?;
-    handle
-        .join()
-        .map_err(|_| MathlogError::new("interpreter thread panicked"))?
+            .map_err(|e| MathlogError::new(format!("cannot start interpreter thread: {e}")))?;
+        return handle
+            .join()
+            .map_err(|_| MathlogError::new("interpreter thread panicked"))?;
+    }
 }
 
 /// Stack reserved for the interpreter thread (virtual memory; only touched

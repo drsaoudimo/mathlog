@@ -43,20 +43,11 @@ fn all_examples_match_across_backends() {
             .unwrap_or_else(|e| panic!("{name}: JS backend: {e}"));
         assert_eq!(expected, js, "{name}: JS backend differs");
 
-        // Le backend Rust ne supporte pas encore les types utilisateurs
-        // (struct/enum) : on le teste sur le corpus cœur, et on le saute
-        // explicitement (avec mention) pour ces exemples.
-        let has_user_types = mir.lines().any(|line| {
-            let t = line.trim();
-            t.starts_with("struct ") || t.starts_with("enum ")
-        });
-        if has_user_types {
-            println!("{name}: Rust backend skipped (user types not yet supported)");
-        } else {
-            let rust = mathlog::mir_backend::build_and_run_rs(&mathlog::mir_backend::emit_rs(&mir))
-                .unwrap_or_else(|e| panic!("{name}: Rust backend: {e}"));
-            assert_eq!(expected, rust, "{name}: Rust backend differs");
-        }
+        // Les trois backends natifs supportent les types utilisateurs
+        // (struct/enum) : corpus de parité complet.
+        let rust = mathlog::mir_backend::build_and_run_rs(&mathlog::mir_backend::emit_rs(&mir))
+            .unwrap_or_else(|e| panic!("{name}: Rust backend: {e}"));
+        assert_eq!(expected, rust, "{name}: Rust backend differs");
 
         checked += 1;
     }
@@ -96,6 +87,53 @@ fn web_index_html_refers_to_app_js() {
     assert!(js.contains("function main"));
     assert!(html.contains("<script src=\"app.js\">"));
     assert!(Path::new(&dir.join("app.js")).exists());
+}
+
+#[test]
+fn web_target_produces_self_contained_page() {
+    let dir = std::env::temp_dir().join("mllog_web_target");
+    let _ = std::fs::remove_dir_all(&dir);
+    let status = Command::new(env!("CARGO_BIN_EXE_mlc"))
+        .args([
+            "build",
+            &format!("{}/hello.mlog", examples_dir()),
+            "--target",
+            "web",
+            "-o",
+            dir.to_str().unwrap(),
+        ])
+        .status()
+        .expect("run mlc build --target web");
+    assert!(status.success(), "mlc build --target web failed");
+    let html = std::fs::read_to_string(dir.join("index.html")).expect("index.html");
+    assert!(html.contains("<pre id=\"out\">"), "missing #out element");
+    assert!(html.contains("function main"), "inline JS missing in index.html");
+    let js = std::fs::read_to_string(dir.join("app.js")).expect("app.js");
+    assert!(js.contains("function main"), "app.js missing entry point");
+
+    // Vérification réelle dans un navigateur : la page auto-porteuse doit
+    // afficher la sortie dans #out (file://, aucun serveur requis).
+    let probe = Command::new("chromium")
+        .args([
+            "--headless",
+            "--no-sandbox",
+            "--disable-gpu",
+            "--virtual-time-budget=5000",
+            "--dump-dom",
+            &format!("file://{}", dir.join("index.html").display()),
+        ])
+        .output();
+    match probe {
+        Ok(out) if out.status.success() => {
+            let dom = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                dom.contains("267.75"),
+                "the web page did not render its output in #out:\n{dom}"
+            );
+        }
+        Ok(_) => { /* navigateur absent/en échec ici : on ne vérifie pas */ }
+        Err(_) => { /* pas de navigateur : on ne vérifie pas */ }
+    }
 }
 
 #[test]

@@ -12,8 +12,8 @@ fn usage() {
          \x20 mlc check <file.mlog>              semantic/type check\n\
          \x20 mlc mir   <file.mlog>              print Mathlog IR\n\
          \x20 mlc run   <file.mlog>              execute with the bootstrap interpreter
-                  \x20 mlc run   <file.mlog> --target c|js|rust|wasm  compile (C/gcc, JS/Node, Rust/rustc, wasm) and run
-                  \x20 mlc build <file.mlog> --target c|js|rust|wasm [-o dir] [--run]
+                  \x20 mlc run   <file.mlog> --target c|js|rust|wasm|web  compile and run
+                  \x20 mlc build <file.mlog> --target c|js|rust|wasm|web [-o dir] [--run]
          \x20                                       emit artifacts (and run with --run)\n\
          \x20 mlc --help"
     );
@@ -324,6 +324,35 @@ fn main() -> ExitCode {
                     }
                 }
                 println!("écrit : {dir}/app.js et {dir}/index.html");
+                return ExitCode::SUCCESS;
+            }
+            if target == "web" {
+                // application web autonome : un seul index.html avec le JS
+                // inline (aucun serveur, aucun fichier app.js à charger).
+                let js = emit_js(&mir);
+                let inline = js.replace("</script", "<\\/script");
+                fs::write(Path::new(&dir).join("app.js"), &js).expect("write app.js");
+                let html = format!(
+                    "<!doctype html>\n<meta charset=\"utf-8\">\n<title>Mathlog — {}</title>\n\
+                      <style>body{{font-family:system-ui;margin:2rem}}pre{{background:#111;color:#eee;\n\
+                      padding:1rem;border-radius:8px;min-height:12rem;white-space:pre-wrap}}</style>\n\
+                      <h1>Mathlog</h1>\n<pre id=\"out\"></pre>\n<script>\n{inline}\n</script>\n",
+                    trim_ext(&path)
+                );
+                fs::write(Path::new(&dir).join("index.html"), html).expect("write index.html");
+                if want_run {
+                    match build_and_run_js(&js) {
+                        Ok(output) => {
+                            print!("{output}");
+                            return ExitCode::SUCCESS;
+                        }
+                        Err(error) => {
+                            eprintln!("{error}");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                }
+                println!("écrit : {dir}/index.html (autonome, JS inline) et {dir}/app.js");
                 return ExitCode::SUCCESS;
             }
             if target == "rust" {

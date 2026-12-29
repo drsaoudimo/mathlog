@@ -1331,6 +1331,9 @@ pub struct RsBackend {
     arm_open: std::cell::Cell<bool>,
     /// signatures des fonctions utilisateur : nom -> types des paramètres
     sigs: HashMap<String, Vec<String>>,
+    /// définitions de types (struct/enum) du MIR courant : Rust exige une
+    /// valeur initiale pour chaque variable, il n'y a pas de "zéro" générique.
+    defs: Vec<TypeDef>,
 }
 
 impl RsBackend {
@@ -1338,7 +1341,16 @@ impl RsBackend {
         RsBackend {
             arm_open: std::cell::Cell::new(false),
             sigs: HashMap::new(),
+            defs: Vec::new(),
         }
+    }
+
+    pub fn set_defs(&mut self, defs: &[TypeDef]) {
+        self.defs = defs.to_vec();
+    }
+
+    fn find_def(&self, name: &str) -> Option<&TypeDef> {
+        self.defs.iter().find(|d| d.name == name)
     }
 
     /// Enregistre les signatures (nom -> paramètres) pour la coercition
@@ -1391,6 +1403,130 @@ fn rs_type(t: &str) -> &'static str {
         }
         _ => "i64",
     }
+}
+
+/// Type Rust d'un champ MIR (string -> String, array<T> -> Vec<...>).
+fn rs_field_type(t: &str) -> String {
+    let t = t.trim();
+    if let Some(inner) = t.strip_prefix("array<") {
+        let inner = &inner[inner.find('<').unwrap() + 1..inner.rfind('>').unwrap()];
+        return format!("Vec<{}>", rs_field_type(inner));
+    }
+    let bare = bare_type(t);
+    match bare {
+        "string" => "String".to_string(),
+        "bool" => "bool".to_string(),
+        "f32" | "f64" | "float" | "double" | "f" => "f64".to_string(),
+        _ if t.starts_with("struct ") || t.starts_with("enum ") => bare.to_string(),
+        _ => "i64".to_string(),
+    }
+}
+
+/// Un type est `Copy` en Rust si tous ses champs/charges le sont (pas de String,
+/// pas de tableau) : utile pour les affectations MIR qui copient une valeur.
+fn rs_is_copyable(t: &str, defs: &[TypeDef]) -> bool {
+    let t = t.trim();
+    match t {
+        "i64" | "f64" | "bool" | "i32" | "i16" | "i8" | "u64" | "u32" | "u16" | "u8" => true,
+        "string" | "&string" => false,
+        _ if t.starts_with("array<") => false,
+        _ => {
+            if let Some(inner) = t.strip_prefix("struct ").or_else(|| t.strip_prefix("enum ")) {
+                let name = inner.trim();
+                let Some(def) = defs.iter().find(|d| d.name == name) else {
+                    return false;
+                };
+                if def.is_enum {
+                    def.variants
+                        .iter()
+                        .all(|(_, p)| p.iter().all(|pt| rs_is_copyable(pt, defs)))
+                } else {
+                    def.fields.iter().all(|(_, ft)| rs_is_copyable(ft, defs))
+                }
+            } else {
+                false
+            }
+        }
+    }
+}
+
+/// Type Rust d'un type MIR, en dépliant `struct X` / `enum X` -> `X`.
+fn rs_type_s(t: &str) -> String {
+    let t = t.trim();
+    if let Some(inner) = t.strip_prefix("struct ").or_else(|| t.strip_prefix("enum ")) {
+        return inner.trim().to_string();
+    }
+    rs_type(t).to_string()
+}
+
+fn rs_is_user(t: &str) -> bool {
+    let t = t.trim();
+    t.starts_with("struct ") || t.starts_with("enum ")
+}
+
+/// Valeur initiale d'un type (Rust exige une valeur à la déclaration).
+fn rs_default_value(b: &RsBackend, ty: &str) -> String {
+    let t = ty.trim();
+    if let Some(def) = b.find_def(bare_type(t)) {
+        if def.is_enum {
+            let (v, p) = &def.variants[0];
+            if p.is_empty() {
+                return format!("{}::{}", def.name, v);
+            }
+            let args: Vec<String> = p.iter().map(|pt| rs_default_value(b, pt)).collect();
+            return format!("{}::{}({})", def.name, v, args.join(", "));
+        }
+        let fields: Vec<String> = def
+            .fields
+            .iter()
+            .map(|(f, ft)| format!("{}: {}", f, rs_default_value(b, ft)))
+            .collect();
+        return format!("{} {{ {} }}", def.name, fields.join(", "));
+    }
+    let rt = rs_type_s(t);
+    match rt.as_str() {
+        "String" => "String::new()".to_string(),
+        "bool" => "false".to_string(),
+        _ if rt.starts_with("Vec<") => "Vec::new()".to_string(),
+        "f64" => "0.0".to_string(),
+        _ => "0".to_string(),
+    }
+}
+
+/// Temps produits par les lignes `test N = enum_match(...) -> [t1, ...]` :
+/// le résultat est un booléen, les payloads ont les types des charges utiles.
+fn collect_test_temps(body: &str, defs: &[TypeDef]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for line in body.lines() {
+        let t = line.trim();
+        let Some(rest) = t.strip_prefix("test ") else { continue };
+        let Some((lhs, rhs)) = rest.split_once(" = enum_match(") else { continue };
+        let result = lhs.trim();
+        let Some(close) = rhs.rfind(") -> [") else { continue };
+        let args = &rhs[..close];
+        let Some((_scr, tail)) = args.split_once(", ") else { continue };
+        let Some((enum_name, variant)) = tail.rsplit_once('.') else { continue };
+        let def = match defs.iter().find(|d| d.name == enum_name.trim() && d.is_enum) {
+            Some(d) => d,
+            None => continue,
+        };
+        let vp = match def.variants.iter().find(|(v, _)| v == variant.trim()) {
+            Some((_, p)) => p,
+            None => continue,
+        };
+        let temps: Vec<String> = rhs[close + 6..]
+            .trim_end_matches(']')
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        out.push((result.trim_start_matches('%').trim_start_matches('$').to_string(), "bool".to_string()));
+        for (pi, tmp) in temps.iter().enumerate() {
+            let ty = vp.get(pi).cloned().unwrap_or_else(|| "i64".to_string());
+            out.push((tmp.trim_start_matches('%').trim_start_matches('$').to_string(), ty));
+        }
+    }
+    out
 }
 
 fn rs_is_float(t: &str) -> bool {
@@ -1753,14 +1889,22 @@ fn max<T: Into<f64>, U: Into<f64>>(a: T, b: U) -> f64 {
         let params: Vec<String> = f
             .params
             .iter()
-            .map(|(n, t)| format!("{}: {}", rs_ident(n), rs_type(t)))
+            .map(|(n, t)| format!("{}: {}", rs_ident(n), rs_type_s(t)))
             .collect();
-        let ret = if f.void { "()" } else { rs_type(&f.ret) };
+        let ret = if f.void { "()".to_string() } else { rs_type_s(&f.ret) };
         format!("fn {}({}) -> {} {{\n", name, params.join(", "), ret)
     }
 
     fn fn_open(&self, f: &Func, _body: &str) -> String {
-        let (list, _mutable) = rs_collect(f);
+        let (mut list, _mutable) = rs_collect(f);
+        // les temps produits par enum_match n'apparaissent dans le corps QUE
+        // dans les lignes `test` : ils doivent être prédéclarés ici aussi.
+        let known: HashSet<String> = list.iter().map(|(n, _)| n.clone()).collect();
+        for (n, t) in collect_test_temps(&f.body, &self.defs) {
+            if !known.contains(&n) {
+                list.push((n, t));
+            }
+        }
         let params: HashSet<&str> = f.params.iter().map(|(n, _)| n.as_str()).collect();
         let mut s = String::new();
         let state = f.body.contains("jump ") || f.body.contains("branch ");
@@ -1769,13 +1913,17 @@ fn max<T: Into<f64>, U: Into<f64>>(a: T, b: U) -> f64 {
             if params.contains(n.as_str()) {
                 continue; // déjà déclaré par les paramètres
             }
-            let ty = rs_type(t);
-            let init = match ty {
-                "String" => "String::new()",
-                "bool" => "false",
-                _ if ty.starts_with("Vec<") => "Vec::new()",
-                "f64" => "0.0",
-                _ => "0",
+            let ty = rs_type_s(t);
+            let init = if rs_is_user(t) {
+                rs_default_value(self, t)
+            } else {
+                match ty.as_str() {
+                    "String" => "String::new()".to_string(),
+                    "bool" => "false".to_string(),
+                    _ if ty.starts_with("Vec<") => "Vec::new()".to_string(),
+                    "f64" => "0.0".to_string(),
+                    _ => "0".to_string(),
+                }
             };
             // tout est mutable : les déclarations MIR sont émises en affectation
             s.push_str(&format!("  let mut {}: {} = {};\n", rs_ident(n), ty, init));
@@ -1887,7 +2035,9 @@ fn max<T: Into<f64>, U: Into<f64>>(a: T, b: U) -> f64 {
         // tout est prédéclaré dans fn_open : `decl` devient une affectation
         let n = self.ident(name);
         let t = ty.trim();
-        if rs_is_string(t) {
+        if rs_is_user(t) {
+            format!("  {} = {};\n", n, init)
+        } else if rs_is_string(t) {
             format!("  {} = ml_into_string(&{});\n", n, init)
         } else if rs_is_array(t) || rs_is_bool(t) {
             format!("  {} = {};\n", n, init)
@@ -1901,7 +2051,9 @@ fn max<T: Into<f64>, U: Into<f64>>(a: T, b: U) -> f64 {
     fn assign(&self, ty: &str, name: &str, expr: &str) -> String {
         let n = self.ident(name);
         let t = ty.trim();
-        if rs_is_string(t) {
+        if rs_is_user(t) {
+            format!("  {} = {};\n", n, expr)
+        } else if rs_is_string(t) {
             format!("  {} = ml_into_string(&{});\n", n, expr)
         } else if rs_is_array(t) || rs_is_bool(t) {
             format!("  {} = {};\n", n, expr)
@@ -2039,6 +2191,162 @@ fn max<T: Into<f64>, U: Into<f64>>(a: T, b: U) -> f64 {
 
     fn copy_array(&self, _ty: &str, name: &str, src: &str) -> Option<String> {
         Some(format!("  {} = {}.clone();\n", self.ident(name), self.ident(src)))
+    }
+
+    fn type_decls(&self, defs: &[TypeDef]) -> String {
+        let mut out = String::new();
+        for def in defs {
+            if def.is_enum {
+                let variants: Vec<String> = def
+                    .variants
+                    .iter()
+                    .map(|(v, p)| {
+                        if p.is_empty() {
+                            v.clone()
+                        } else {
+                            format!("{}({})", v, p.join(", "))
+                        }
+                    })
+                    .collect();
+                let copy = def
+                    .variants
+                    .iter()
+                    .all(|(_, p)| p.iter().all(|pt| rs_is_copyable(pt, &self.defs)));
+                let deriv = if copy { "#[derive(Clone, Copy)]" } else { "#[derive(Clone)]" };
+                out.push_str(&format!(
+                    "{}\npub enum {} {{ {} }}\n\n",
+                    deriv, def.name, variants.join(", ")
+                ));
+            } else {
+                let copy = def
+                    .fields
+                    .iter()
+                    .all(|(_, ft)| rs_is_copyable(ft, &self.defs));
+                let deriv = if copy { "#[derive(Clone, Copy)]" } else { "#[derive(Clone)]" };
+                let fields: Vec<String> = def
+                    .fields
+                    .iter()
+                    .map(|(f, t)| format!("    pub {}: {},", f, rs_field_type(t)))
+                    .collect();
+                out.push_str(&format!(
+                    "{}\npub struct {} {{\n{}\n}}\n\n",
+                    deriv, def.name, fields.join("\n")
+                ));
+            }
+        }
+        out
+    }
+
+    fn struct_lit(&self, type_name: &str, fields: &[(String, String)]) -> Option<String> {
+        let body: Vec<String> = fields
+            .iter()
+            .map(|(f, v)| format!("{}: {}", f, v))
+            .collect();
+        Some(format!("{} {{ {} }}", type_name, body.join(", ")))
+    }
+
+    fn field_access(&self, target: &str, field: &str) -> Option<String> {
+        Some(format!("{}.{}", target, field))
+    }
+
+    fn field_assign_stmt(&self, target: &str, field: &str, value: &str) -> Option<String> {
+        let empty: HashMap<String, String> = HashMap::new();
+        let t = self.atom(target, &empty);
+        Some(format!("  {}.{} = {};\n", t, field, value))
+    }
+
+    fn enum_construct(
+        &self,
+        defs: &[TypeDef],
+        enum_name: &str,
+        variant: &str,
+        payload: &[String],
+        _ty: &str,
+    ) -> Option<String> {
+        let def = defs.iter().find(|d| d.name == enum_name && d.is_enum)?;
+        let (_, vp) = def.variants.iter().find(|(v, _)| v == variant)?;
+        if payload.len() != vp.len() {
+            return None;
+        }
+        if payload.is_empty() {
+            Some(format!("{}::{}", enum_name, variant))
+        } else {
+            Some(format!("{}::{}({})", enum_name, variant, payload.join(", ")))
+        }
+    }
+
+    fn enum_test(&self, defs: &[TypeDef], line: &str) -> Option<String> {
+        let line = line.trim().trim_end_matches(';');
+        let rest = line.strip_prefix("test ")?;
+        let (lhs, rhs) = rest.split_once(" = enum_match(")?;
+        let result = lhs.trim();
+        let close = rhs.rfind(") -> [")?;
+        let args = &rhs[..close];
+        let temps: Vec<String> = rhs[close + 6..]
+            .trim_end_matches(']')
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let (scrutinee, tail) = args.split_once(", ")?;
+        let (enum_name, variant) = tail.rsplit_once('.')?;
+        let enum_name = enum_name.trim();
+        let variant = variant.trim();
+        let def = defs.iter().find(|d| d.name == enum_name && d.is_enum)?;
+        let (_vi, vp) = def.variants.iter().find(|(v, _)| v == variant)?;
+
+        let empty: HashMap<String, String> = HashMap::new();
+        let scrutinee_rs = self.atom(scrutinee.trim(), &empty);
+        let result_rs = self.ident(result.trim_start_matches('%').trim_start_matches('$'));
+        let et = format!("__ml_et_{}", result_rs);
+
+        let mut out = String::new();
+        out.push_str(&format!(
+            "  let mut {}: {} = {};\n",
+            et, bare_type(enum_name), scrutinee_rs
+        ));
+        out.push_str(&format!("  {} = false;\n", result_rs));
+
+        let mut binds: Vec<String> = Vec::new();
+        let mut assigns: Vec<String> = Vec::new();
+        for pi in 0..vp.len() {
+            let pat = format!("__ml_p{}", pi);
+            binds.push(pat.clone());
+            if let Some(tmp) = temps.get(pi) {
+                let name = self.ident(tmp.trim_start_matches('%').trim_start_matches('$'));
+                assigns.push(format!("{} = {};", name, pat));
+            }
+        }
+        let pattern = if binds.is_empty() {
+            format!("{}::{}", enum_name, variant)
+        } else {
+            format!("{}::{}({})", enum_name, variant, binds.join(", "))
+        };
+        out.push_str(&format!(
+            "  match {} {{\n    {} => {{ {} = true; {} }}\n    _ => {{}}\n  }}\n",
+            et, pattern, result_rs, assigns.join(" ")
+        ));
+        let _ = (def, vp);
+        Some(out)
+    }
+
+    fn phi_decl(&self, ty: &str, name: &str) -> Option<String> {
+        let n = self.ident(name);
+        let rt = rs_type_s(ty);
+        if rs_is_user(ty) {
+            let default = rs_default_value(self, ty);
+            Some(format!("  let {}: {} = {};\n", n, rt, default))
+        } else if rs_is_string(ty) {
+            Some(format!("  let {}: String = String::new();\n", n))
+        } else if rs_is_array(ty) {
+            Some(format!("  let {}: Vec<i64> = Vec::new();\n", n))
+        } else if rs_is_bool(ty) {
+            Some(format!("  let {}: bool = false;\n", n))
+        } else if rs_is_float(ty) {
+            Some(format!("  let {}: f64 = 0.0;\n", n))
+        } else {
+            Some(format!("  let {}: i64 = 0;\n", n))
+        }
     }
 
     fn atom_ty(&self, atom: &str, vars: &HashMap<String, String>) -> Option<String> {
@@ -2267,6 +2575,7 @@ pub fn emit_rs(mir: &str) -> String {
     }
     let mut backend = RsBackend::new();
     backend.set_sigs(&annotated);
+    backend.set_defs(&parse_type_defs(&annotated));
     let mut s = emit(&annotated, &backend);
     if !s.contains("fn main() {") {
         s.push_str("\nfn main() {\n    let code = mathlog_main();\n    if code != 0 { std::process::exit(code as i32); }\n}\n");
@@ -2459,6 +2768,12 @@ pub fn emit(mir: &str, b: &dyn Backend) -> String {
             if let Some(items) = phi_map.get(bname) {
                 for (n, ty, v) in items {
                     let e = translate_expr(v, &vars, b);
+                    // un phi peut recevoir `nil` sur un chemin (retour implicite) :
+                    // la valeur par défaut de la cible (0 / String::new()) suffit,
+                    // et le chemin qui produisait réellement la valeur l'écrit.
+                    if e == "nil" {
+                        continue;
+                    }
                     pending_phis.push(b.assign(ty, n, &e));
                 }
             }
