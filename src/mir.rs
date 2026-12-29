@@ -1070,7 +1070,10 @@ impl<'a> MirBuilder<'a> {
                     });
                 }
                 let (body_op, _) = self.lower_expr(&arm.body)?;
-                incoming.push((body_op, arm_block));
+                // le corps peut créer des blocs (&& / || / match imbriqué) : l'arête
+                // du phi doit partir de la bloc courant, pas du bloc d'entrée de l'arm
+                let arm_end = self.current;
+                incoming.push((body_op, arm_end));
                 self.set_terminator(MirTerminator::Jump(join))?;
                 self.current = next_check;
             }
