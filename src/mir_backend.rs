@@ -773,13 +773,27 @@ fn sdl_parts<'a>(args: &'a str, n: usize) -> Option<Vec<&'a str>> {
     if parts.len() == n { Some(parts) } else { None }
 }
 
+/// print_raw : affiche sans newline (le MIR typifie le résultat nil, mais
+/// l'émetteur C l'assigne parfois à un temporaire double : les helpers
+/// renvoient donc 0.0 après l'impression).
+const PRINT_RAW_HELPERS: &str = r#"
+static double ml_print_raw_str(const char* s) { fputs(s, stdout); return 0.0; }
+static double ml_print_raw_ll(long long v) { printf("%lld", v); return 0.0; }
+static double ml_print_raw_d(double v) { if (fabs(v) < 1e15 && v == floor(v)) printf("%lld", (long long)v); else printf("%g", v); return 0.0; }
+static double ml_print_raw_bool(_Bool v) { printf("%s", v ? "true" : "false"); return 0.0; }
+"#;
+
 impl Backend for CBackend {
     fn name(&self) -> &'static str {
         if self.sdl { "game" } else { "c" }
     }
 
     fn extra_prelude(&self) -> String {
-        if self.sdl { SDL_HELPERS.to_string() } else { String::new() }
+        let mut s = PRINT_RAW_HELPERS.to_string();
+        if self.sdl {
+            s.push_str(SDL_HELPERS);
+        }
+        s
     }
 
     fn prelude(&self) -> String {
@@ -853,11 +867,28 @@ impl Backend for CBackend {
         "  return 0;\n}\n\n".to_string()
     }
 
-    fn fn_close_typed(&self, _ret: &str, void: bool) -> String {
+    fn fn_close_typed(&self, ret: &str, void: bool) -> String {
         if void {
             "  return;\n}\n\n".to_string()
         } else {
-            "  return 0;\n}\n\n".to_string()
+            // Valeur par défaut du bon type (le corps peut déjà avoir renvoyé :
+            // cette ligne est alors simplement inatteignable, mais doit être
+            // typée comme le type de retour, surtout pour struct/string).
+            let r = ret.trim();
+            let stripped = r
+                .strip_prefix("struct ")
+                .or_else(|| r.strip_prefix("enum "))
+                .unwrap_or(r);
+            let default: String = if r == "string" || r == "&string" {
+                "\"\"".to_string()
+            } else if r == "bool" {
+                "false".to_string()
+            } else if r.starts_with("struct ") || r.starts_with("enum ") {
+                format!("({stripped}){{ 0 }}")
+            } else {
+                "0".to_string()
+            };
+            format!("  return {default};\n}}\n\n")
         }
     }
 
@@ -1001,6 +1032,25 @@ impl Backend for CBackend {
                 sdl_parts(args, 1).map(|p| format!("ml_sdl_delay((int)({}))", p[0]))
             }
             "sdl_quit" if self.sdl => Some("ml_sdl_quit()".to_string()),
+            "print_raw" => {
+                let raw = args.trim();
+                let a = self.atom(raw, _vars);
+                let key = raw.trim_start_matches('%').trim_start_matches('$').trim();
+                let ty = _vars.get(key).cloned().unwrap_or_default();
+                let helper = if (raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"'))
+                    || ty == "string"
+                    || ty == "&string"
+                {
+                    "ml_print_raw_str"
+                } else if ty == "bool" {
+                    "ml_print_raw_bool"
+                } else if ty == "f64" || ty == "f32" || ty == "float" || ty == "double" {
+                    "ml_print_raw_d"
+                } else {
+                    "ml_print_raw_ll"
+                };
+                Some(format!("({helper}({a}), 0.0)"))
+            }
             "len" => {
                 let raw = args.trim();
                 let a = self.atom(raw, _vars);
@@ -1075,12 +1125,24 @@ impl Backend for CBackend {
 
     fn type_decls(&self, defs: &[TypeDef]) -> String {
         let mut out = String::new();
+        // les champs de struct utilisent le nom nu (ex. `env: Env`) alors que
+        // c_type ne connaît que les préfixes `struct `/`enum ` : on résout
+        // les noms de types utilisateur avant l'émission C.
+        let user_names: HashSet<&str> = defs.iter().map(|d| d.name.as_str()).collect();
+        let field_type = |t: &str| -> String {
+            let t = t.trim();
+            if user_names.contains(t) {
+                t.to_string()
+            } else {
+                c_type(t)
+            }
+        };
         for def in defs {
             if !def.is_enum {
                 let fields: Vec<String> = def
                     .fields
                     .iter()
-                    .map(|(n, t)| format!("{} {};", c_type(t), n))
+                    .map(|(n, t)| format!("{} {};", field_type(t), n))
                     .collect();
                 out.push_str(&format!(
                     "typedef struct {} {{ {} }} {};\n",
@@ -3142,10 +3204,72 @@ fn ml_emit_module(funcs: &mut Vec<Func>) {
     }
 }
 
+/// Normalise les annotations de type des résultats de comparaison : une
+/// comparaison renvoie toujours `bool`. Certains modules porteraient une
+/// annotation erronée (ex. `string` sur `%y NOTEQUAL 0`), ce qui ferait
+/// déclarer un `const char*` pour un booléen en C/Rust.
+fn normalize_comparison_types(mir: &str) -> String {
+    const OPS: [&str; 6] = [
+        "EQUAL",
+        "NOTEQUAL",
+        "LESS",
+        "LESSEQUAL",
+        "GREATER",
+        "GREATEREQUAL",
+    ];
+    let has_cmp_op = |rhs: &str| -> bool {
+        let mut in_str = false;
+        let mut tok = String::new();
+        for ch in rhs.chars() {
+            match ch {
+                '"' => in_str = !in_str,
+                c if c.is_alphanumeric() || c == '_' => {
+                    if !in_str {
+                        tok.push(c);
+                    }
+                }
+                _ => {
+                    if !in_str && OPS.contains(&tok.as_str()) {
+                        return true;
+                    }
+                    tok.clear();
+                }
+            }
+        }
+        !in_str && OPS.contains(&tok.as_str())
+    };
+    let mut out = String::with_capacity(mir.len() + 16);
+    for line in mir.lines() {
+        if let Some(eq) = line.find(" = ") {
+            let head = &line[..eq];
+            let rhs = line[eq + 3..].trim_end();
+            let rhs = rhs.strip_suffix(';').unwrap_or(rhs);
+            if has_cmp_op(rhs)
+                && head.contains(':')
+                && !head.contains('(')
+                && !head.contains('{')
+            {
+                if let Some(colon) = head.rfind(':') {
+                    let tmp = head[..colon].trim_end();
+                    let ty = head[colon + 1..].trim();
+                    if ty != "bool" {
+                        out.push_str(&format!("{tmp}: bool = {rhs};\n"));
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
 pub fn emit(mir: &str, b: &dyn Backend) -> String {
-    let mut funcs = parse_functions(mir);
+    let mir = normalize_comparison_types(mir);
+    let mut funcs = parse_functions(&mir);
     ml_emit_module(&mut funcs);
-    let defs = parse_type_defs(mir);
+    let defs = parse_type_defs(&mir);
     let void_fns: HashSet<String> = funcs.iter().filter(|f| f.void).map(|f| f.name.clone()).collect();
     let mut out = String::new();
     out.push_str(&b.prelude());

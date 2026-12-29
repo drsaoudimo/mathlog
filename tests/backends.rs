@@ -287,3 +287,43 @@ fn game_target_runs_sdl_headless() {
         "expected 120 frames, got: {stdout}"
     );
 }
+
+#[test]
+fn c_print_raw_prints_without_newline() {
+    let mir = "fn main() -> i32 {\n\
+        block0:\n\
+        %0: nil = call print_raw(\"A\");\n\
+        %1: i64 = convert 1 to i64;\n\
+        %2: nil = call print_raw(%1);\n\
+        %3: nil = call print_raw(\"B\");\n\
+        return 0;\n\
+        }\n";
+    let out = mathlog::mir_backend::build_and_run_c(&mathlog::mir_backend::emit_c(mir))
+        .unwrap_or_else(|e| panic!("C print_raw: {e}"));
+    assert_eq!(out, "A1B");
+}
+
+#[test]
+fn c_forces_bool_on_comparison_results() {
+    // Le MIR peut porter une annotation erronée (`string` sur une comparaison) ;
+    // le backend C doit la normaliser en bool et continuer à compiler.
+    let mir = "fn f(y: i64) -> i64 {\n\
+        block0:\n\
+        %0: i64 = y;\n\
+        %1: string = %0 NOTEQUAL 0;\n\
+        return %0;\n\
+        }\n\
+        fn main() -> i32 {\n\
+        block0:\n\
+        %0: i64 = convert 5 to i64;\n\
+        %1: i64 = call f(%0);\n\
+        %2: nil = call print(%1);\n\
+        return 0;\n\
+        }\n";
+    let c = mathlog::mir_backend::emit_c(mir);
+    assert!(c.contains("_Bool t1"), "comparison not normalized to bool:\n{c}");
+    assert!(!c.contains("const char* t1"), "bool leaked as string:\n{c}");
+    let out = mathlog::mir_backend::build_and_run_c(&c)
+        .unwrap_or_else(|e| panic!("C build: {e}"));
+    assert_eq!(out, "5\n");
+}
