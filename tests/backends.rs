@@ -327,3 +327,30 @@ fn c_forces_bool_on_comparison_results() {
         .unwrap_or_else(|e| panic!("C build: {e}"));
     assert_eq!(out, "5\n");
 }
+
+#[test]
+fn mini_lexer_matches_c_backend() {
+    // Fixture d'autocompilation : le backend C doit produire la même sortie
+    // que l'interpréteur (valide print_raw, structs et comparaisons de chaînes).
+    let mlc = env!("CARGO_BIN_EXE_mlc");
+    let example = format!("{}/examples/mini_lexer.mlog", env!("CARGO_MANIFEST_DIR"));
+    let interp = Command::new(mlc)
+        .arg("run")
+        .arg(&example)
+        .output()
+        .expect("run interpreter");
+    let c = Command::new(mlc)
+        .arg("run")
+        .arg(&example)
+        .arg("--target")
+        .arg("c")
+        .output()
+        .expect("run C backend");
+    assert!(interp.status.success(), "interpreter failed");
+    assert!(c.status.success(), "C backend failed: {}", String::from_utf8_lossy(&c.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&interp.stdout),
+        String::from_utf8_lossy(&c.stdout),
+        "mini_lexer: C backend differs from interpreter"
+    );
+}
