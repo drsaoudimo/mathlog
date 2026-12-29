@@ -284,6 +284,153 @@ pub fn split_args(args: &str) -> Vec<String> {
 // Backend : seule la syntaxe change, la structure est commune
 // ---------------------------------------------------------------------------
 
+/// Une définition de type utilisateur telle que vue dans le texte MIR.
+#[derive(Clone, Debug, Default)]
+pub struct TypeDef {
+    pub name: String,
+    pub fields: Vec<(String, String)>,
+    pub variants: Vec<(String, Vec<String>)>,
+    pub is_enum: bool,
+}
+
+/// Extrait les définitions `struct T { f: ty, ... }` / `enum E { V(ty), W }`
+/// enregistrées dans l'en-tête MIR (utiles aux cibles pour connaître l'ABI).
+pub fn parse_type_defs(mir: &str) -> Vec<TypeDef> {
+    let mut out = Vec::new();
+    for line in mir.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("struct ") {
+            let Some(open) = rest.find('{') else { continue };
+            let name = rest[..open].trim().to_string();
+            let body = rest[open + 1..].trim_end_matches('}').trim();
+            let fields = if body.trim().is_empty() {
+                Vec::new()
+            } else {
+                split_top_level(body, ',')
+                    .iter()
+                    .filter_map(|f| {
+                        let (n, ty) = f.split_once(':')?;
+                        Some((n.trim().to_string(), ty.trim().to_string()))
+                    })
+                    .collect()
+            };
+            out.push(TypeDef {
+                name,
+                fields,
+                variants: Vec::new(),
+                is_enum: false,
+            });
+        } else if let Some(rest) = t.strip_prefix("enum ") {
+            let Some(open) = rest.find('{') else { continue };
+            let name = rest[..open].trim().to_string();
+            let body = rest[open + 1..].trim_end_matches('}').trim();
+            let mut variants = Vec::new();
+            if !body.trim().is_empty() {
+                for v in split_top_level(body, ',') {
+                    let v = v.trim();
+                    if v.is_empty() {
+                        continue;
+                    }
+                    if let Some(open) = v.find('(') {
+                        let payload = v[open + 1..]
+                            .rsplit_once(')')
+                            .map(|(p, _)| split_top_level(p.trim(), ','))
+                            .unwrap_or_default();
+                        let payload: Vec<String> = payload
+                            .iter()
+                            .map(|p| p.trim().to_string())
+                            .filter(|p| !p.is_empty())
+                            .collect();
+                        variants.push((v[..open].trim().to_string(), payload));
+                    } else {
+                        variants.push((v.to_string(), Vec::new()));
+                    }
+                }
+            }
+            out.push(TypeDef {
+                name,
+                fields: Vec::new(),
+                variants,
+                is_enum: true,
+            });
+        }
+    }
+    out
+}
+
+/// Sépare sur `sep` hors parenthèses/accolades.
+fn split_top_level(s: &str, sep: char) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut current = String::new();
+    for c in s.chars() {
+        match c {
+            '(' | '{' | '[' => depth += 1,
+            ')' | '}' | ']' => depth -= 1,
+            _ if c == sep && depth == 0 => {
+                out.push(current.trim().to_string());
+                current.clear();
+                continue;
+            }
+            _ => {}
+        }
+        current.push(c);
+    }
+    if !current.trim().is_empty() {
+        out.push(current.trim().to_string());
+    }
+    out
+}
+
+/// `struct Point` / `enum Point` -> `Point`.
+fn bare_type(t: &str) -> &str {
+    t.trim()
+        .strip_prefix("struct ")
+        .or_else(|| t.trim().strip_prefix("enum "))
+        .unwrap_or(t.trim())
+}
+
+/// `struct Point { x: 3, y: 4 }` -> (`Point`, [("x", "3"), ...]).
+fn parse_struct_lit(expr: &str) -> Option<(String, Vec<(String, String)>)> {
+    let rest = expr.trim().strip_prefix("struct ")?;
+    let open = rest.find('{')?;
+    let type_name = rest[..open].trim().to_string();
+    let body = rest[open + 1..].strip_suffix('}')?.trim();
+    let fields = split_top_level(body, ',')
+        .iter()
+        .filter_map(|pair| {
+            let (f, v) = pair.split_once(':')?;
+            Some((f.trim().to_string(), v.trim().to_string()))
+        })
+        .collect();
+    Some((type_name, fields))
+}
+
+/// `enum Shape.Circle (2.0, 3.0)` -> (`Shape`, `Circle`, ["2.0", "3.0"]).
+fn parse_enum_construct(expr: &str) -> Option<(String, String, Vec<String>)> {
+    let rest = expr.trim().strip_prefix("enum ")?;
+    let (head, payload) = match rest.find('(') {
+        Some(i) => (&rest[..i], Some(&rest[i + 1..rest.rfind(')')?])),
+        None => (rest, None),
+    };
+    let (enum_name, variant) = head.rsplit_once('.')?;
+    let payload = payload
+        .map(|p| split_top_level(p.trim(), ','))
+        .unwrap_or_default();
+    Some((
+        enum_name.trim().to_string(),
+        variant.trim().to_string(),
+        payload,
+    ))
+}
+
+/// `field $p, x` -> (`$p`, `x`).
+fn parse_field_access(expr: &str) -> Option<(String, String)> {
+    let rest = expr.trim().strip_prefix("field ")?;
+    let (target, field) = rest.split_once(", ")?;
+    Some((target.trim().to_string(), field.trim().to_string()))
+}
+
 pub trait Backend {
     fn name(&self) -> &'static str;
     /// Includes / helpers (une fois par programme).
@@ -360,30 +507,74 @@ pub trait Backend {
         false
     }
     fn print_stmt(&self, arg: &str, vars: &HashMap<String, String>) -> String;
+
+    /// Déclarations des types utilisateurs (struct/enum) pour cette cible.
+    fn type_decls(&self, _defs: &[TypeDef]) -> String {
+        String::new()
+    }
+    /// `struct Point { x: e1, y: e2 }` -> expression d'initialisation.
+    fn struct_lit(&self, _type_name: &str, _fields: &[(String, String)]) -> Option<String> {
+        None
+    }
+    /// Accès à un champ sur une opérande déjà traduite.
+    fn field_access(&self, _target: &str, _field: &str) -> Option<String> {
+        None
+    }
+    /// Énoncé `target.field = value;` (chaîne complète, indentation incluse).
+    fn field_assign_stmt(&self, _target: &str, _field: &str, _value: &str) -> Option<String> {
+        None
+    }
+    /// Construction `Enum.Variant(payload...)` -> expression de valeur.
+    fn enum_construct(
+        &self,
+        _defs: &[TypeDef],
+        _enum_name: &str,
+        _variant: &str,
+        _payload: &[String],
+        _ty: &str,
+    ) -> Option<String> {
+        None
+    }
+    /// `test %r = enum_match(%s, E.V) -> [%t1, ...];` -> énoncés déclarant
+    /// le résultat et les payloads (si la cible sait le faire).
+    fn enum_test(&self, _defs: &[TypeDef], _line: &str) -> Option<String> {
+        None
+    }
+    /// Déclaration d'un temp de résultat de phi (non prédéclaré par la cible).
+    fn phi_decl(&self, _ty: &str, _name: &str) -> Option<String> {
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------
 // C / natif (gcc)
 // ---------------------------------------------------------------------------
 
-fn c_type(t: &str) -> &'static str {
-    match t.trim() {
-        "string" | "&string" => "const char*",
-        "f32" | "f64" | "float" | "double" | "f" => "double",
+fn c_type(t: &str) -> String {
+    let t = t.trim();
+    if let Some(inner) = t.strip_prefix("struct ") {
+        return inner.trim().to_string();
+    }
+    if let Some(inner) = t.strip_prefix("enum ") {
+        return inner.trim().to_string();
+    }
+    match t {
+        "string" | "&string" => "const char*".to_string(),
+        "f32" | "f64" | "float" | "double" | "f" => "double".to_string(),
         "i8" | "i16" | "i32" | "i64" | "usize" | "isize" | "u8" | "u16" | "u32" | "u64" | "i"
-        | "u" => "long long",
-        "bool" => "_Bool",
-        _ if t.starts_with("array<") => "const char*",
-        _ => "double",
+        | "u" => "long long".to_string(),
+        "bool" => "_Bool".to_string(),
+        _ if t.starts_with("array<") => "const char*".to_string(),
+        _ => "double".to_string(),
     }
 }
 
-fn c_ret(t: &str) -> &'static str {
+fn c_ret(t: &str) -> String {
     match t.trim() {
-        "f64" | "f32" => "double",
-        "bool" => "_Bool",
-        "string" => "const char*",
-        _ => "long long",
+        "f64" | "f32" => "double".to_string(),
+        "bool" => "_Bool".to_string(),
+        "string" => "const char*".to_string(),
+        _ => "long long".to_string(),
     }
 }
 
@@ -656,6 +847,146 @@ impl Backend for CBackend {
             format!("  print({});\n", a)
         }
     }
+
+    fn type_decls(&self, defs: &[TypeDef]) -> String {
+        let mut out = String::new();
+        for def in defs {
+            if !def.is_enum {
+                let fields: Vec<String> = def
+                    .fields
+                    .iter()
+                    .map(|(n, t)| format!("{} {};", c_type(t), n))
+                    .collect();
+                out.push_str(&format!(
+                    "typedef struct {} {{ {} }} {};\n",
+                    def.name,
+                    fields.join(" "),
+                    def.name
+                ));
+            } else {
+                let mut members: Vec<String> = Vec::new();
+                for (vi, (_variant, payload)) in def.variants.iter().enumerate() {
+                    for (pi, p) in payload.iter().enumerate() {
+                        members.push(format!("{} v{}_{};", c_type(p), vi, pi));
+                    }
+                }
+                if members.is_empty() {
+                    members.push("long long v0_;".to_string());
+                }
+                // Structure imbriquée plutôt que union : plusieurs variantes
+                // peuvent être initialisées simultanément (initialiseurs
+                // designés C) et l'ABI reste simple.
+                out.push_str(&format!(
+                    "typedef struct {} {{ long long tag; struct {{ {} }} u; }} {};\n",
+                    def.name,
+                    members.join(" "),
+                    def.name
+                ));
+            }
+        }
+        out
+    }
+
+    fn struct_lit(&self, type_name: &str, fields: &[(String, String)]) -> Option<String> {
+        let inits: Vec<String> = fields
+            .iter()
+            .map(|(f, v)| format!(".{} = {}", f, v))
+            .collect();
+        Some(format!("({}){{ {} }}", type_name, inits.join(", ")))
+    }
+
+    fn field_access(&self, target: &str, field: &str) -> Option<String> {
+        Some(format!("{}.{}", target, field))
+    }
+
+    fn field_assign_stmt(&self, target: &str, field: &str, value: &str) -> Option<String> {
+        let empty: HashMap<String, String> = HashMap::new();
+        let t = self.atom(target, &empty);
+        Some(format!("  {}.{} = {};\n", t, field, value))
+    }
+
+    fn enum_construct(
+        &self,
+        defs: &[TypeDef],
+        enum_name: &str,
+        variant: &str,
+        payload: &[String],
+        ty: &str,
+    ) -> Option<String> {
+        let def = defs.iter().find(|d| d.name == enum_name && d.is_enum)?;
+        let vi = def.variants.iter().position(|(v, _)| v == variant)?;
+        let vp = def.variants[vi].1.clone();
+        let mut init = format!(".tag = {}", vi);
+        for (pi, value) in payload.iter().enumerate() {
+            init.push_str(&format!(", .u.v{}_{} = {}", vi, pi, value));
+        }
+        let _ = vp;
+        Some(format!("({}){{ {} }}", bare_type(ty), init))
+    }
+
+    fn phi_decl(&self, ty: &str, name: &str) -> Option<String> {
+        let n = self.ident(name);
+        let t = c_type(ty);
+        if ty.contains("struct") || ty.contains("enum") || ty.trim_start().starts_with("array<") {
+            Some(format!("  {} {};\n", t, n))
+        } else if is_string_type(ty) {
+            Some(format!("  const char* {} = 0;\n", n))
+        } else {
+            Some(format!("  {} {} = 0;\n", t, n))
+        }
+    }
+
+    fn enum_test(&self, defs: &[TypeDef], line: &str) -> Option<String> {
+        let line = line.trim().trim_end_matches(';');
+        let rest = line.strip_prefix("test ")?;
+        let (lhs, rhs) = rest.split_once(" = enum_match(")?;
+        let result = lhs.trim();
+        let close = rhs.rfind(") -> [")?;
+        let args = &rhs[..close];
+        let temps: Vec<String> = rhs[close + 6..]
+            .trim_end_matches(']')
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let (scrutinee, rest2) = args.split_once(", ")?;
+        let (enum_name, variant) = rest2.rsplit_once('.')?;
+        let enum_name = enum_name.trim();
+        let variant = variant.trim();
+        let def = defs.iter().find(|d| d.name == enum_name && d.is_enum)?;
+        let vi = def.variants.iter().position(|(v, _)| v == variant)?;
+        let vp = def.variants[vi].1.clone();
+        let empty: HashMap<String, String> = HashMap::new();
+        let scrutinee_c = self.atom(scrutinee.trim(), &empty);
+        let result_c = self.ident(result.trim_start_matches('%').trim_start_matches('$'));
+        let et_name = format!("__ml_et_{}", result_c);
+        let mut out = String::new();
+        out.push_str(&format!(
+            "  {} {} = {};\n",
+            c_type(&format!("enum {}", enum_name)),
+            et_name,
+            scrutinee_c
+        ));
+        for (pi, p) in vp.iter().enumerate() {
+            let t = temps.get(pi).cloned().unwrap_or_default();
+            let cname = self.ident(t.trim_start_matches('%').trim_start_matches('$'));
+            out.push_str(&format!("  {} {};\n", c_type(p), cname));
+        }
+        out.push_str(&format!(
+            "  bool {} = ({} .tag == {});\n",
+            result_c, et_name, vi
+        ));
+        for (pi, _p) in vp.iter().enumerate() {
+            let t = temps.get(pi).cloned().unwrap_or_default();
+            let cname = self.ident(t.trim_start_matches('%').trim_start_matches('$'));
+            out.push_str(&format!(
+                "  if ({} .tag == {}) {{ {} = {} .u.v{}_{}; }}\n",
+                et_name, vi, cname, et_name, vi, pi
+            ));
+        }
+        let _ = vp;
+        Some(out)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -904,6 +1235,90 @@ impl Backend for JsBackend {
     fn print_stmt(&self, arg: &str, vars: &HashMap<String, String>) -> String {
         let a = translate_expr(arg, vars, self);
         format!("  ml_print({});\n", a)
+    }
+
+    fn type_decls(&self, _defs: &[TypeDef]) -> String {
+        String::new()
+    }
+
+    fn struct_lit(&self, _type_name: &str, fields: &[(String, String)]) -> Option<String> {
+        let body = fields
+            .iter()
+            .map(|(f, v)| format!("{}: {}", f, v))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Some(format!("({{ {} }})", body))
+    }
+
+    fn field_access(&self, target: &str, field: &str) -> Option<String> {
+        Some(format!("{}.{}", target, field))
+    }
+
+    fn field_assign_stmt(&self, target: &str, field: &str, value: &str) -> Option<String> {
+        let empty: HashMap<String, String> = HashMap::new();
+        let t = self.atom(target, &empty);
+        Some(format!("  {}.{} = {};\n", t, field, value))
+    }
+
+    fn enum_construct(
+        &self,
+        _defs: &[TypeDef],
+        _enum_name: &str,
+        variant: &str,
+        payload: &[String],
+        _ty: &str,
+    ) -> Option<String> {
+        Some(format!(
+            "({{ __tag: \"{}\", __payload: [{}] }})",
+            variant,
+            payload.join(", ")
+        ))
+    }
+
+    fn enum_test(&self, defs: &[TypeDef], line: &str) -> Option<String> {
+        let line = line.trim().trim_end_matches(';');
+        let rest = line.strip_prefix("test ")?;
+        let (lhs, rhs) = rest.split_once(" = enum_match(")?;
+        let result = lhs.trim();
+        let close = rhs.rfind(") -> [")?;
+        let args = &rhs[..close];
+        let temps: Vec<String> = rhs[close + 6..]
+            .trim_end_matches(']')
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let (scrutinee, rest2) = args.split_once(", ")?;
+        let (enum_name, variant) = rest2.rsplit_once('.')?;
+        let enum_name = enum_name.trim();
+        let variant = variant.trim();
+        let def = defs.iter().find(|d| d.name == enum_name && d.is_enum)?;
+        let (vi, vp) = def.variants.iter().find(|(v, _)| v == variant)?;
+        let empty: HashMap<String, String> = HashMap::new();
+        let scrutinee_js = self.atom(scrutinee.trim(), &empty);
+        let result_js = self.ident(result.trim_start_matches('%').trim_start_matches('$'));
+        let et_name = format!("__ml_et_{}", result_js);
+        let mut out = String::new();
+        out.push_str(&format!("  var {} = {};\n", et_name, scrutinee_js));
+        for (pi, _p) in vp.iter().enumerate() {
+            let t = temps.get(pi).cloned().unwrap_or_default();
+            let cname = self.ident(t.trim_start_matches('%').trim_start_matches('$'));
+            out.push_str(&format!("  var {};\n", cname));
+        }
+        out.push_str(&format!(
+            "  {} = ({} .__tag === \"{}\");\n",
+            result_js, et_name, variant
+        ));
+        for (pi, _p) in vp.iter().enumerate() {
+            let t = temps.get(pi).cloned().unwrap_or_default();
+            let cname = self.ident(t.trim_start_matches('%').trim_start_matches('$'));
+            out.push_str(&format!(
+                "  if ({} .__tag === \"{}\") {{ {} = {} .__payload[{}]; }}\n",
+                et_name, variant, cname, et_name, pi
+            ));
+        }
+        let _ = vi;
+        Some(out)
     }
 }
 
@@ -1710,6 +2125,21 @@ fn max<T: Into<f64>, U: Into<f64>>(a: T, b: U) -> f64 {
     }
 }
 
+/// Résultats de phi `%8: f64 = phi [...]` -> (nom, type).
+fn collect_phi_temps(body: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for line in body.lines() {
+        let t = line.trim();
+        let Some(rest) = t.strip_prefix('%') else { continue };
+        let Some((name, rest)) = rest.split_once(':') else { continue };
+        if !rest.contains(" = phi ") {
+            continue;
+        }
+        out.push((name.trim().to_string(), rest.split(" = phi ").next().unwrap_or("").trim().to_string()));
+    }
+    out
+}
+
 /// Découpe une ligne de déclaration/affectation MIR en (mot-clé, lhs, expr, typé).
 fn parse_decl(t: &str) -> Option<(&str, &str, &str, bool)> {
     let (kw, rest) = if let Some(r) = t.strip_prefix("let ") {
@@ -1986,9 +2416,11 @@ fn translate_expr(expr: &str, vars: &HashMap<String, String>, b: &dyn Backend) -
 
 pub fn emit(mir: &str, b: &dyn Backend) -> String {
     let funcs = parse_functions(mir);
+    let defs = parse_type_defs(mir);
     let void_fns: HashSet<String> = funcs.iter().filter(|f| f.void).map(|f| f.name.clone()).collect();
     let mut out = String::new();
     out.push_str(&b.prelude());
+    out.push_str(&b.type_decls(&defs));
     for f in &funcs {
         if f.name == "__module" {
             continue;
@@ -2007,29 +2439,59 @@ pub fn emit(mir: &str, b: &dyn Backend) -> String {
 
         out.push_str(&b.fn_head(f));
         out.push_str(&b.fn_open(f, &f.body));
+        // résultats de phi : la cible C ne les déclare pas tout seul
+        if !b.predeclares() {
+            for (name, ty) in collect_phi_temps(&f.body) {
+                if !declared.contains(&name) {
+                    if let Some(decl) = b.phi_decl(&ty, &name) {
+                        out.push_str(&decl);
+                    }
+                    declared.insert(name.clone());
+                    vars.insert(name.clone(), ty.clone());
+                }
+            }
+        }
         for (bname, lines) in &blocks {
             out.push_str(&b.label(bname));
-            // phi : chaque prédécesseur affecte la valeur entrante juste avant
-            // son saut (jump/branch) — pas au début du bloc, sinon un temp
-            // calculé dans ce même bloc serait lu avant d'exister.
-            let mut phis_done = false;
+            // phi : chaque prédécesseur affecte sa valeur AVANT son saut
+            // (émise juste avant le terme du bloc, pas au début).
+            let mut pending_phis: Vec<String> = Vec::new();
+            if let Some(items) = phi_map.get(bname) {
+                for (n, ty, v) in items {
+                    let e = translate_expr(v, &vars, b);
+                    pending_phis.push(b.assign(ty, n, &e));
+                }
+            }
             for line in lines {
+                let is_terminator = line.starts_with("jump ")
+                    || line.starts_with("branch ")
+                    || line == "return;"
+                    || line.starts_with("return ");
+                if is_terminator {
+                    for p in &pending_phis {
+                        out.push_str(p);
+                    }
+                    pending_phis.clear();
+                }
                 let line = line.trim();
                 if line.is_empty() {
                     continue;
                 }
-                if !phis_done && (line.starts_with("jump ") || line.starts_with("branch ")) {
-                    phis_done = true;
-                    if let Some(items) = phi_map.get(bname) {
-                        for (n, ty, v) in items {
-                            let e = translate_expr(v, &vars, b);
-                            if b.predeclares() || declared.contains(n) {
-                                out.push_str(&b.assign(ty, n, &e));
-                            } else {
-                                // le temp du phi n'a pas encore été déclaré (ex. `false`)
-                                out.push_str(&b.decl(ty, n, &e));
-                                declared.insert(n.clone());
-                                vars.insert(n.clone(), ty.clone());
+                if let Some(_test) = line.strip_prefix("test ") {
+                    if let Some(code) = b.enum_test(&defs, line) {
+                        out.push_str(&code);
+                        continue;
+                    }
+                }
+                if let Some(rest) = line.strip_prefix("field ") {
+                    let body = rest.trim_end_matches(';');
+                    if let Some((target, value)) = body.split_once(" = ") {
+                        if let Some((target, field)) = target.split_once(" . ") {
+                            if let Some(code) =
+                                b.field_assign_stmt(target.trim(), field.trim(), value.trim())
+                            {
+                                out.push_str(&code);
+                                continue;
                             }
                         }
                     }
@@ -2061,15 +2523,20 @@ pub fn emit(mir: &str, b: &dyn Backend) -> String {
                     let rest = rest.trim_end_matches(';').trim();
                     let (lhs, expr) = rest.split_once('=').unwrap_or((rest, "0"));
                     let lhs = lhs.trim();
-                    let (name, ty) = if let Some((n, t)) = lhs.split_once(':') {
-                        (
+                    let name_part = lhs.split_once(':').map(|(n, _)| n).unwrap_or(lhs);
+                    let raw = name_part.trim().trim_start_matches('$');
+                    let known = vars.get(raw).cloned();
+                    let (name, ty) = match lhs.split_once(':') {
+                        Some((n, t)) => (
                             n.trim().trim_start_matches('$').to_string(),
-                            t.trim().to_string(),
-                        )
-                    } else {
-                        let raw = lhs.trim_start_matches('$');
-                        let ty = vars.get(raw).cloned().unwrap_or_else(|| "i64".to_string());
-                        (raw.to_string(), ty)
+                            // la déclaration connue (vars) prime sur une éventuelle
+                            // annotation obsolète sur la ligne d'affectation
+                            known.unwrap_or_else(|| t.trim().to_string()),
+                        ),
+                        None => (
+                            raw.to_string(),
+                            known.unwrap_or_else(|| "i64".to_string()),
+                        ),
                     };
                     let e = translate_expr(expr.trim(), &vars, b);
                     out.push_str(&b.assign(&ty, &name, &e));
@@ -2083,11 +2550,65 @@ pub fn emit(mir: &str, b: &dyn Backend) -> String {
                 if expr.starts_with("phi [") {
                     continue;
                 }
+                if let Some((type_name, fields)) = parse_struct_lit(&expr) {
+                    let pairs: Vec<(String, String)> = fields
+                        .iter()
+                        .map(|(f, raw)| (f.clone(), translate_expr(raw.trim(), &vars, b)))
+                        .collect();
+                    if let Some(init) = b.struct_lit(&type_name, &pairs) {
+                        if declared.contains(&name) && (mutable.contains(&name) || is_mut) {
+                            out.push_str(&b.assign(&ty, &name, &init));
+                        } else {
+                            out.push_str(&b.decl(&ty, &name, &init));
+                            declared.insert(name.clone());
+                            vars.insert(name.clone(), ty.clone());
+                        }
+                        continue;
+                    }
+                }
+                if let Some((enum_name, variant, payload)) = parse_enum_construct(&expr) {
+                    let payload: Vec<String> = payload
+                        .iter()
+                        .map(|p| translate_expr(p.trim(), &vars, b))
+                        .collect();
+                    if let Some(init) =
+                        b.enum_construct(&defs, &enum_name, &variant, &payload, &ty)
+                    {
+                        if declared.contains(&name) && (mutable.contains(&name) || is_mut) {
+                            out.push_str(&b.assign(&ty, &name, &init));
+                        } else {
+                            out.push_str(&b.decl(&ty, &name, &init));
+                            declared.insert(name.clone());
+                            vars.insert(name.clone(), ty.clone());
+                        }
+                        continue;
+                    }
+                }
+                if let Some((target, field)) = parse_field_access(&expr) {
+                    let t = translate_expr(target.trim(), &vars, b);
+                    if let Some(e) = b.field_access(&t, field.trim()) {
+                        if declared.contains(&name) && (mutable.contains(&name) || is_mut) {
+                            out.push_str(&b.assign(&ty, &name, &e));
+                        } else {
+                            out.push_str(&b.decl(&ty, &name, &e));
+                            declared.insert(name.clone());
+                            vars.insert(name.clone(), ty.clone());
+                        }
+                        continue;
+                    }
+                }
                 if expr.starts_with("call print(") {
                     let arg = expr
                         .trim_start_matches("call print(")
                         .trim_end_matches(')')
                         .trim();
+                    // Le résultat nil d'un print peut être capturé par un phi :
+                    // le déclarer quand même pour que la cible le connaisse.
+                    if !declared.contains(&name) && ty != "void" && ty != "unknown" {
+                        out.push_str(&b.decl(&ty, &name, "0"));
+                        declared.insert(name.clone());
+                        vars.insert(name.clone(), ty.clone());
+                    }
                     out.push_str(&b.print_stmt(arg, &vars));
                     continue;
                 }

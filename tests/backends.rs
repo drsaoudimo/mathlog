@@ -23,6 +23,8 @@ fn all_examples_match_across_backends() {
         "foreach",
         "for_loop",
         "hello",
+        "structs",
+        "enums",
     ];
     let mut checked = 0;
     for name in core {
@@ -41,13 +43,24 @@ fn all_examples_match_across_backends() {
             .unwrap_or_else(|e| panic!("{name}: JS backend: {e}"));
         assert_eq!(expected, js, "{name}: JS backend differs");
 
-        let rust = mathlog::mir_backend::build_and_run_rs(&mathlog::mir_backend::emit_rs(&mir))
-            .unwrap_or_else(|e| panic!("{name}: Rust backend: {e}"));
-        assert_eq!(expected, rust, "{name}: Rust backend differs");
+        // Le backend Rust ne supporte pas encore les types utilisateurs
+        // (struct/enum) : on le teste sur le corpus cœur, et on le saute
+        // explicitement (avec mention) pour ces exemples.
+        let has_user_types = mir.lines().any(|line| {
+            let t = line.trim();
+            t.starts_with("struct ") || t.starts_with("enum ")
+        });
+        if has_user_types {
+            println!("{name}: Rust backend skipped (user types not yet supported)");
+        } else {
+            let rust = mathlog::mir_backend::build_and_run_rs(&mathlog::mir_backend::emit_rs(&mir))
+                .unwrap_or_else(|e| panic!("{name}: Rust backend: {e}"));
+            assert_eq!(expected, rust, "{name}: Rust backend differs");
+        }
 
         checked += 1;
     }
-    assert_eq!(checked, 8, "expected the 8 core examples");
+    assert_eq!(checked, 10, "expected the 10 parity examples");
 }
 
 #[test]

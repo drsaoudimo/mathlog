@@ -1,5 +1,7 @@
+use std::collections::HashSet;
+
 use crate::ast::{
-    BinaryOp, Expr, Function, Literal, Pattern, Program, Stmt, UnaryOp,
+    BinaryOp, Expr, Function, Literal, Pattern, Program, Stmt, Type, UnaryOp,
 };
 use crate::error::{MathlogError, Result};
 use crate::type_checker::{TypeInfo, UserType, ValueType};
@@ -9,6 +11,9 @@ pub struct MirModule {
     /// Top-level statements, represented as an implicit module function.
     pub module: MirFunction,
     pub functions: Vec<MirFunction>,
+    /// User type definitions (`struct Point { ... }`, `enum Shape { ... }`)
+    /// emitted by the MIR text so back-ends can generate their own ABI.
+    pub prelude: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -198,20 +203,64 @@ pub fn lower(program: &Program, types: &TypeInfo) -> Result<MirModule> {
         }
     }
     let module = module_builder.finish(Vec::new());
-    Ok(MirModule { module, functions })
+    Ok(MirModule {
+        module,
+        functions,
+        prelude: render_type_defs(program),
+    })
+}
+
+/// Render user type definitions in the MIR text so back-ends know the ABI of
+/// aggregates (struct fields, enum variants/payloads).
+fn render_type_defs(program: &Program) -> String {
+    let mut out = String::new();
+    for statement in &program.statements {
+        match statement {
+            Stmt::Struct(s) => {
+                let fields: Vec<String> = s
+                    .fields
+                    .iter()
+                    .map(|f| format!("{}: {}", f.name, f.ty.name()))
+                    .collect();
+                out.push_str(&format!("struct {} {{ {} }}\n", s.name, fields.join(", ")));
+            }
+            Stmt::Enum(e) => {
+                let variants: Vec<String> = e
+                    .variants
+                    .iter()
+                    .map(|v| match &v.payload {
+                        Some(types) if types.is_empty() => v.name.clone(),
+                        Some(types) => format!(
+                            "{}({})",
+                            v.name,
+                            types.iter().map(|t| t.name()).collect::<Vec<_>>().join(", ")
+                        ),
+                        None => v.name.clone(),
+                    })
+                    .collect();
+                out.push_str(&format!("enum {} {{ {} }}\n", e.name, variants.join(", ")));
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 fn lower_function(function: &Function, types: &TypeInfo) -> Result<MirFunction> {
-    let params = function
+    let params: Vec<MirParam> = function
         .params
         .iter()
         .map(|parameter| MirParam {
             name: parameter.name.clone(),
-            ty: ValueType::from(parameter.ty.clone()),
+            ty: resolve_value_type(&parameter.ty, types),
         })
         .collect();
-    let return_type = function.return_type.clone().map(ValueType::from);
+    let return_type = function
+        .return_type
+        .as_ref()
+        .map(|ty| resolve_value_type(ty, types));
     let mut builder = MirBuilder::new(&function.name, types, return_type);
+    builder.declared.extend(params.iter().map(|parameter| parameter.name.clone()));
     builder.lower_statements(&function.body)?;
     Ok(builder.finish(params))
 }
@@ -230,6 +279,10 @@ struct MirBuilder<'a> {
     current: usize,
     temp_types: Vec<ValueType>,
     loop_stack: Vec<LoopBlocks>,
+    /// Names already bound in this function. Re-declaration (`let` twice, or a
+    /// loop variable re-initialised) is lowered to an assignment, because the
+    /// MIR/backend IR has a flat function scope and C cannot redeclare a name.
+    declared: HashSet<String>,
 }
 
 impl<'a> MirBuilder<'a> {
@@ -246,8 +299,35 @@ impl<'a> MirBuilder<'a> {
             current: 0,
             temp_types: Vec::new(),
             loop_stack: Vec::new(),
-        }
-    }
+            			declared: HashSet::new(),
+            		}
+            	}
+
+            	/// Emit a local binding. If the name is already bound in this function the
+            	/// instruction becomes an assignment (flat MIR scope, as required by the
+            	/// C/JS/Rust backends).
+            	fn emit_local_let(
+            		&mut self,
+            		name: &str,
+            		ty: ValueType,
+            		mutable: bool,
+            		value: MirOperand,
+            	) {
+            		if self.declared.contains(name) {
+            			self.emit(MirInstruction::Assign {
+            				name: name.to_string(),
+            				value,
+            			});
+            		} else {
+            			self.declared.insert(name.to_string());
+            			self.emit(MirInstruction::Let {
+            				name: name.to_string(),
+            				ty,
+            				mutable,
+            				value,
+            			});
+            		}
+            	}
 
     fn finish(mut self, params: Vec<MirParam>) -> MirFunction {
         // Unreachable blocks are retained for inspection, but every block gets
@@ -292,12 +372,7 @@ impl<'a> MirBuilder<'a> {
                     None => value_type.clone(),
                 };
                 let value = self.convert(value, value_type, &target_type)?;
-                self.emit(MirInstruction::Let {
-                    name: name.clone(),
-                    ty: target_type,
-                    mutable: *mutable,
-                    value,
-                });
+                self.emit_local_let(name, target_type, *mutable, value);
                 Ok(())
             }
             Stmt::Expr(expression) => {
@@ -437,12 +512,7 @@ impl<'a> MirBuilder<'a> {
         body: &[Stmt],
     ) -> Result<()> {
         let (start_operand, _) = self.lower_expr(start)?;
-        self.emit(MirInstruction::Let {
-            name: var.to_string(),
-            ty: ValueType::I64,
-            mutable: true,
-            value: start_operand,
-        });
+        self.emit_local_let(var, ValueType::I64, true, start_operand);
 
         let condition_block = self.fresh_block();
         let body_block = self.fresh_block();
@@ -509,12 +579,7 @@ impl<'a> MirBuilder<'a> {
             ValueType::String => MirOperand::Constant(MirConstant::String(String::new())),
             _ => MirOperand::Nil,
         };
-        self.emit(MirInstruction::Let {
-            name: var.to_string(),
-            ty: elem_ty.clone(),
-            mutable: true,
-            value: default,
-        });
+        self.emit_local_let(var, elem_ty.clone(), false, default);
         let index_name = format!("__ml_idx_{}", self.blocks.len());
         self.emit(MirInstruction::Let {
             name: index_name.clone(),
@@ -707,7 +772,14 @@ impl<'a> MirBuilder<'a> {
                                 for argument in args {
                                     lowered_args.push(self.lower_expr(argument)?.0);
                                 }
-                                let result = self.fresh_temp(ty.clone());
+                                // Le typage d'un appel à une variante peut laisser
+                                // le type en Unknown : on déduit le type enum.
+                                let result_ty = if matches!(ty, ValueType::Unknown) {
+                                    ValueType::Enum(name.clone())
+                                } else {
+                                    ty.clone()
+                                };
+                                let result = self.fresh_temp(result_ty.clone());
                                 let payload = if payload.is_empty() {
                                     None
                                 } else {
@@ -718,9 +790,9 @@ impl<'a> MirBuilder<'a> {
                                     enum_name: name.clone(),
                                     variant: field.clone(),
                                     payload,
-                                    ty: ty.clone(),
+                                    ty: result_ty.clone(),
                                 });
-                                return Ok((MirOperand::Temp(result), ty));
+                                return Ok((MirOperand::Temp(result), result_ty));
                             }
                         }
                     }
@@ -796,15 +868,20 @@ impl<'a> MirBuilder<'a> {
                     if let Some(UserType::Enum { variants }) = self.types.user_types.get(name) {
                         if let Some((_, payload)) = variants.iter().find(|(v, _)| v == field) {
                             if payload.is_empty() {
-                                let result = self.fresh_temp(ty.clone());
+                                let result_ty = if matches!(ty, ValueType::Unknown) {
+                                    ValueType::Enum(name.clone())
+                                } else {
+                                    ty.clone()
+                                };
+                                let result = self.fresh_temp(result_ty.clone());
                                 self.emit(MirInstruction::Enum {
                                     result,
                                     enum_name: name.clone(),
                                     variant: field.clone(),
                                     payload: None,
-                                    ty: ty.clone(),
+                                    ty: result_ty.clone(),
                                 });
-                                return Ok((MirOperand::Temp(result), ty));
+                                return Ok((MirOperand::Temp(result), result_ty));
                             }
                         }
                     }
@@ -1064,7 +1141,11 @@ impl<'a> MirBuilder<'a> {
         from: ValueType,
         to: &ValueType,
     ) -> Result<MirOperand> {
-        if from == *to || from == ValueType::Unknown || to == &ValueType::Unknown {
+        if from == *to
+            || from == ValueType::Unknown
+            || to == &ValueType::Unknown
+            || user_type_eq(&from, to)
+        {
             return Ok(operand);
         }
         let result = self.fresh_temp(to.clone());
@@ -1114,6 +1195,32 @@ impl<'a> MirBuilder<'a> {
     }
 }
 
+/// Type d'une signature/expression : les types nommés utilisateurs sont
+/// résolus en `Struct`/`Enum` (sinon les back-ends C les traitent comme
+/// des `double`).
+fn resolve_value_type(t: &Type, types: &TypeInfo) -> ValueType {
+    match t {
+        Type::Named(name) => match types.user_types.get(name) {
+            Some(UserType::Struct { .. }) => ValueType::Struct(name.clone()),
+            Some(UserType::Enum { .. }) => ValueType::Enum(name.clone()),
+            _ => ValueType::Named(name.clone()),
+        },
+        other => ValueType::from(other.clone()),
+    }
+}
+
+/// `Named("Point")` et `Struct("Point")` désignent le même type utilisateur
+/// (le parseur conserve parfois la forme brute dans les signatures).
+fn user_type_eq(a: &ValueType, b: &ValueType) -> bool {
+    match (a, b) {
+        (ValueType::Named(n), ValueType::Struct(m)) | (ValueType::Struct(m), ValueType::Named(n)) => {
+            n == m
+        }
+        (ValueType::Named(n), ValueType::Enum(m)) | (ValueType::Enum(m), ValueType::Named(n)) => n == m,
+        _ => false,
+    }
+}
+
 fn constant(literal: &Literal, ty: &ValueType) -> Result<MirConstant> {
     match literal {
         Literal::Integer(value) => match ty {
@@ -1137,7 +1244,11 @@ fn constant(literal: &Literal, ty: &ValueType) -> Result<MirConstant> {
 
 impl MirModule {
     pub fn render(&self) -> String {
-        let mut output = self.module.render();
+        let mut output = self.prelude.clone();
+        if !output.is_empty() && !output.ends_with('\n') {
+            output.push('\n');
+        }
+        output.push_str(&self.module.render());
         for function in &self.functions {
             output.push('\n');
             output.push_str(&function.render());
