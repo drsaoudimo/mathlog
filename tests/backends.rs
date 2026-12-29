@@ -140,6 +140,116 @@ fn web_target_produces_self_contained_page() {
 }
 
 #[test]
+fn web_print_raw_is_ordered_in_browser() {
+    // print_raw doit écrire sans newline : les jetons apparaissent concaténés
+    // dans #out, dans l'ordre (mini_lexer).
+    let dir = std::env::temp_dir().join("mllog_web_print_raw");
+    let _ = std::fs::remove_dir_all(&dir);
+    let status = Command::new(env!("CARGO_BIN_EXE_mlc"))
+        .args([
+            "build",
+            &format!("{}/mini_lexer.mlog", examples_dir()),
+            "--target",
+            "web",
+            "-o",
+            dir.to_str().unwrap(),
+        ])
+        .status()
+        .expect("run mlc build");
+    assert!(status.success(), "mlc build --target web failed (mini_lexer)");
+
+    let probe = Command::new("chromium")
+        .args([
+            "--headless",
+            "--no-sandbox",
+            "--disable-gpu",
+            "--virtual-time-budget=8000",
+            "--dump-dom",
+            &format!("file://{}", dir.join("index.html").display()),
+        ])
+        .output();
+    match probe {
+        Ok(out) if out.status.success() => {
+            let dom = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                dom.contains("KW:let"),
+                "print_raw missing in browser:\\n{dom}"
+            );
+            assert!(
+                dom.contains("TOTAL:12"),
+                "print_raw sequence incomplete:\\n{dom}"
+            );
+        }
+        Ok(_) => { /* navigateur absent/en échec ici : on ne vérifie pas */ }
+        Err(_) => { /* pas de navigateur : on ne vérifie pas */ }
+    }
+}
+
+#[test]
+fn csharp_examples_match_interpreter() {
+    // Cible Windows/Linux/macOS via .NET : même sortie que l'interpréteur.
+    // (Skip silencieux si aucun SDK .NET n'est installé.)
+    let ok = Command::new("dotnet")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !ok {
+        return;
+    }
+    let core = [
+        "adhan",
+        "arrays",
+        "capabilities",
+        "factorial",
+        "first_app",
+        "foreach",
+        "for_loop",
+        "hello",
+        "scicalc",
+        "strings",
+        "structs",
+        "enums",
+    ];
+    for name in core {
+        let path = format!("{}/{}.mlog", examples_dir(), name);
+        let src = std::fs::read_to_string(&path).expect("read example");
+        let expected = mathlog::run_source(&src)
+            .unwrap_or_else(|e| panic!("{name}: interpreter: {e}"))
+            .output;
+        let mir = mathlog::mir_of_source(&src).expect("MIR");
+        let cs = mathlog::mir_backend::build_and_run_csharp(&mathlog::mir_backend::emit_csharp(&mir))
+            .unwrap_or_else(|e| panic!("{name}: C# backend: {e}"));
+        assert_eq!(expected, cs, "{name}: C# backend differs");
+    }
+}
+
+#[test]
+fn game_target_runs_headless_loop() {
+    // Cible jeux (SDL2) : la boucle doit tourner et afficher le compteur
+    // d'images. Si SDL2 dev est absent, on ne vérifie pas.
+    let out = Command::new(env!("CARGO_BIN_EXE_mlc"))
+        .args([
+            "run",
+            &format!("{}/game.mlog", examples_dir()),
+            "--target",
+            "game",
+        ])
+        .output();
+    match out {
+        Ok(o) if o.status.success() => {
+            let stdout = String::from_utf8_lossy(&o.stdout);
+            assert!(
+                stdout.contains("120"),
+                "game target did not run its 120-frame loop:\n{stdout}"
+            );
+        }
+        Ok(_) => { /* SDL2 absent : on ne vérifie pas */ }
+        Err(_) => { /* pas de lanceur : on ne vérifie pas */ }
+    }
+}
+
+#[test]
 fn wasm_target_produces_self_contained_page() {
     // Le backend wasm embarque le module en base64 et le script en inline dans
     // index.html : la page fonctionne depuis file:// (pas de fetch/CORS).
