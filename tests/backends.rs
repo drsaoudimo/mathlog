@@ -25,6 +25,7 @@ fn all_examples_match_across_backends() {
         "hello",
         "structs",
         "enums",
+        "value_semantics",
     ];
     let mut checked = 0;
     for name in core {

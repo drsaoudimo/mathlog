@@ -502,6 +502,12 @@ pub trait Backend {
     fn negate(&self, x: &str) -> String;
     fn array_literal(&self, ty: &str, name: &str, elems: &[String]) -> Option<String>;
     fn copy_array(&self, ty: &str, name: &str, src: &str) -> Option<String>;
+    /// Copie par valeur d'un agrégat (`let q = p;` avec `p: struct`). Les cibles
+    /// à sémantique de valeur (C, Rust) rendent l'expression telle quelle ; le JS
+    /// doit cloner, sinon `q` et `p` partagent le même objet.
+    fn copy_value(&self, _ty: &str, expr: &str) -> String {
+        expr.to_string()
+    }
     /// JS pré-déclare toutes les variables (dispatch par switch), C non.
     fn predeclares(&self) -> bool {
         false
@@ -995,7 +1001,17 @@ impl Backend for CBackend {
 
 pub struct JsBackend;
 
-const JS_PRELUDE: &str = r#"function ml_g(v) {
+const JS_PRELUDE: &str = r#"function ml_cp(v) {
+  /* copie profonde : les tableaux et structs Mathlog ont une sémantique de valeur */
+  if (Array.isArray(v)) return v.map(ml_cp);
+  if (v !== null && typeof v === "object") {
+    var o = {};
+    for (var k in v) o[k] = ml_cp(v[k]);
+    return o;
+  }
+  return v;
+}
+function ml_g(v) {
   if (typeof v === "string") return v;
   if (typeof v === "boolean") return v ? "true" : "false";
   if (!isFinite(v)) return String(v);
@@ -1229,7 +1245,16 @@ impl Backend for JsBackend {
     }
 
     fn copy_array(&self, _ty: &str, name: &str, src: &str) -> Option<String> {
-        Some(format!("  {} = {};\n", self.ident(name), self.ident(src)))
+        Some(format!("  {} = ml_cp({});\n", self.ident(name), self.ident(src)))
+    }
+
+    fn copy_value(&self, ty: &str, expr: &str) -> String {
+        let t = ty.trim();
+        if t.starts_with("struct ") || t.starts_with("array<") {
+            format!("ml_cp({})", expr)
+        } else {
+            expr.to_string()
+        }
     }
 
     fn print_stmt(&self, arg: &str, vars: &HashMap<String, String>) -> String {
@@ -2653,11 +2678,18 @@ pub fn emit(mir: &str, b: &dyn Backend) -> String {
                         }
                     }
                 }
+                // `$q = $p;` / `$q = %t;` sur un agrégat : copie par valeur
+                let is_atom_ref = {
+                    let t = expr.trim();
+                    (t.starts_with('$') || t.starts_with('%'))
+                        && t[1..].chars().all(|c| c.is_alphanumeric() || c == '_')
+                };
+                let wrap = |e: String| if is_atom_ref { b.copy_value(&ty, &e) } else { e };
                 if declared.contains(&name) && (mutable.contains(&name) || is_mut) {
-                    let e = translate_expr(&expr, &vars, b);
+                    let e = wrap(translate_expr(&expr, &vars, b));
                     out.push_str(&b.assign(&ty, &name, &e));
                 } else {
-                    let e = translate_expr(&expr, &vars, b);
+                    let e = wrap(translate_expr(&expr, &vars, b));
                     out.push_str(&b.decl(&ty, &name, &e));
                     declared.insert(name.clone());
                     if is_mut {
