@@ -12,14 +12,21 @@ fn examples_dir() -> String {
 
 #[test]
 fn all_examples_match_across_backends() {
-    let dir = examples_dir();
+    // corpus de parité : les 8 exemples cœur (les mini_* sont des fixtures
+    // d'autocompilation, hors du corpus de parité multi-backends)
+    let core = [
+        "adhan",
+        "arrays",
+        "capabilities",
+        "factorial",
+        "first_app",
+        "foreach",
+        "for_loop",
+        "hello",
+    ];
     let mut checked = 0;
-    for entry in std::fs::read_dir(&dir).expect("examples/") {
-        let path = entry.expect("entry").path();
-        if path.extension().and_then(|e| e.to_str()) != Some("mlog") {
-            continue;
-        }
-        let name = path.file_stem().unwrap().to_string_lossy().to_string();
+    for name in core {
+        let path = format!("{}/{}.mlog", examples_dir(), name);
         let src = std::fs::read_to_string(&path).expect("read example");
         let expected = mathlog::run_source(&src)
             .unwrap_or_else(|e| panic!("{name}: interpreter: {e}"))
@@ -34,9 +41,13 @@ fn all_examples_match_across_backends() {
             .unwrap_or_else(|e| panic!("{name}: JS backend: {e}"));
         assert_eq!(expected, js, "{name}: JS backend differs");
 
+        let rust = mathlog::mir_backend::build_and_run_rs(&mathlog::mir_backend::emit_rs(&mir))
+            .unwrap_or_else(|e| panic!("{name}: Rust backend: {e}"));
+        assert_eq!(expected, rust, "{name}: Rust backend differs");
+
         checked += 1;
     }
-    assert!(checked >= 8, "expected at least 8 examples, found {checked}");
+    assert_eq!(checked, 8, "expected the 8 core examples");
 }
 
 #[test]

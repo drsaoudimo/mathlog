@@ -339,7 +339,7 @@ impl TypeChecker<'_> {
                     Ok(())
                 }
             }
-            Stmt::Struct(_) | Stmt::Enum(_) => Ok(()),
+            Stmt::Struct(_) | Stmt::Enum(_) | Stmt::Use { .. } => Ok(()),
         }
     }
 
@@ -582,6 +582,13 @@ impl TypeChecker<'_> {
                     )),
                 }
             },
+            Expr::Cast { expr, ty, span } => {
+                let source_type = self.check_expr(expr)?;
+                let target_type = self.resolve_type(ty, *span)?;
+                ensure_convertible(&source_type, &target_type)
+                    .map_err(|error| error.located(*span))?;
+                target_type
+            }
             Expr::Match { scrutinee, arms, span } => {
                 let scrutinee_type = self.check_expr(scrutinee)?;
                 let mut result_type: Option<ValueType> = None;
@@ -778,6 +785,67 @@ impl TypeChecker<'_> {
                 ensure_convertible(&arg_types[0], &ValueType::F64)
                     .map_err(|error| error.located(*span))?;
                 Ok(ValueType::String)
+            }
+            "char_at" => {
+                if arg_types.len() != 2 {
+                    return Err(MathlogError::at(
+                        "'char_at' expects exactly two arguments",
+                        *span,
+                    ));
+                }
+                if arg_types[0] != ValueType::String {
+                    return Err(MathlogError::at(
+                        format!(
+                            "'char_at' expects string as first argument, got {}",
+                            arg_types[0].name()
+                        ),
+                        *span,
+                    ));
+                }
+                ensure_convertible(&arg_types[1], &ValueType::I64)
+                    .map_err(|error| error.located(*span))?;
+                Ok(ValueType::String)
+            }
+            "str_slice" => {
+                if arg_types.len() != 3 {
+                    return Err(MathlogError::at(
+                        "'str_slice' expects exactly three arguments",
+                        *span,
+                    ));
+                }
+                if arg_types[0] != ValueType::String {
+                    return Err(MathlogError::at(
+                        format!(
+                            "'str_slice' expects string as first argument, got {}",
+                            arg_types[0].name()
+                        ),
+                        *span,
+                    ));
+                }
+                ensure_convertible(&arg_types[1], &ValueType::I64)
+                    .map_err(|error| error.located(*span))?;
+                ensure_convertible(&arg_types[2], &ValueType::I64)
+                    .map_err(|error| error.located(*span))?;
+                Ok(ValueType::String)
+            }
+            "str_contains" => {
+                if arg_types.len() != 2 {
+                    return Err(MathlogError::at(
+                        "'str_contains' expects exactly two arguments",
+                        *span,
+                    ));
+                }
+                if arg_types[0] != ValueType::String || arg_types[1] != ValueType::String {
+                    return Err(MathlogError::at(
+                        format!(
+                            "'str_contains' expects (string, string), got ({}, {})",
+                            arg_types[0].name(),
+                            arg_types[1].name()
+                        ),
+                        *span,
+                    ));
+                }
+                Ok(ValueType::Bool)
             }
             _ => {
                 let signature = self.semantic.functions.get(name).cloned().ok_or_else(|| {

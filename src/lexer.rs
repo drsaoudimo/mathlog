@@ -9,6 +9,7 @@ pub enum TokenKind {
     String(String),
 
     Module,
+    Use,
     Fn,
     Let,
     Mut,
@@ -22,6 +23,7 @@ pub enum TokenKind {
     Return,
     Break,
     Continue,
+    As,
     Match,
     In,
     True,
@@ -307,6 +309,7 @@ impl<'a> Lexer<'a> {
         let name = &self.source[start..self.pos];
         match name {
             "module" => TokenKind::Module,
+            "use" => TokenKind::Use,
             "fn" => TokenKind::Fn,
             "let" => TokenKind::Let,
             "mut" => TokenKind::Mut,
@@ -323,6 +326,7 @@ impl<'a> Lexer<'a> {
             "continue" => TokenKind::Continue,
             "true" => TokenKind::True,
             "false" => TokenKind::False,
+            "as" => TokenKind::As,
             "match" => TokenKind::Match,
             _ => TokenKind::Ident(name.to_string()),
         }

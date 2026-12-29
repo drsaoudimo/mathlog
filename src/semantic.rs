@@ -156,7 +156,7 @@ impl SemanticAnalyzer {
                         ));
                     }
                 }
-                Stmt::Struct(_) | Stmt::Enum(_) => {
+                Stmt::Struct(_) | Stmt::Enum(_) | Stmt::Use { .. } => {
                     if !module_scope {
                         return Err(MathlogError::at(
                             "struct/enum declarations are only allowed at module scope",
@@ -209,6 +209,7 @@ impl SemanticAnalyzer {
                 Ok(())
             }
             Expr::Field { target, .. } => self.check_expr(target),
+            Expr::Cast { expr, .. } => self.check_expr(expr),
             Expr::Match { scrutinee, arms, .. } => {
                 self.check_expr(scrutinee)?;
                 for arm in arms {
@@ -259,7 +260,8 @@ pub fn always_returns(statements: &[Stmt]) -> bool {
             | Stmt::Break { .. }
             | Stmt::Continue { .. }
             | Stmt::Struct(_)
-            | Stmt::Enum(_) => false,
+            | Stmt::Enum(_)
+            | Stmt::Use { .. } => false,
         };
         if returns {
             return true;

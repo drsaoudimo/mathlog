@@ -192,7 +192,7 @@ pub fn lower(program: &Program, types: &TypeInfo) -> Result<MirModule> {
     for statement in &program.statements {
         if !matches!(
             statement,
-            Stmt::Function(_) | Stmt::Struct(_) | Stmt::Enum(_)
+            Stmt::Function(_) | Stmt::Struct(_) | Stmt::Enum(_) | Stmt::Use { .. }
         ) {
             module_builder.lower_statement(statement)?;
         }
@@ -368,6 +368,7 @@ impl<'a> MirBuilder<'a> {
                 "enum declarations are only allowed at module scope",
                 definition.span,
             )),
+            Stmt::Use { .. } => Ok(()),
         }
     }
 
@@ -885,6 +886,21 @@ impl<'a> MirBuilder<'a> {
                 )),
             }
         ,
+        Expr::Cast { expr, ty, .. } => {
+            let (operand, _) = self.lower_expr(expr)?;
+            let target = self
+                .types
+                .expr_type(expression)
+                .cloned()
+                .unwrap_or_else(|| ValueType::from(ty.clone()));
+            let result = self.fresh_temp(target.clone());
+            self.emit(MirInstruction::Convert {
+                result,
+                target: target.clone(),
+                operand,
+            });
+            Ok((MirOperand::Temp(result), target))
+        }
         Expr::Match { scrutinee, arms, .. } => {
             let (scrut_op, scrut_ty) = self.lower_expr(scrutinee)?;
             let result_ty = self

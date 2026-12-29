@@ -131,7 +131,7 @@ impl Interpreter {
         for statement in &program.statements {
             if matches!(
                 statement,
-                Stmt::Function(_) | Stmt::Struct(_) | Stmt::Enum(_)
+                Stmt::Function(_) | Stmt::Struct(_) | Stmt::Enum(_) | Stmt::Use { .. }
             ) {
                 continue;
             }
@@ -353,7 +353,7 @@ impl Interpreter {
             }
             Stmt::Break { .. } => Ok(Flow::Break),
             Stmt::Continue { .. } => Ok(Flow::Continue),
-            Stmt::Struct(_) | Stmt::Enum(_) => Ok(Flow::Normal(Value::Nil)),
+            Stmt::Struct(_) | Stmt::Enum(_) | Stmt::Use { .. } => Ok(Flow::Normal(Value::Nil)),
         }
     }
 
@@ -471,6 +471,10 @@ impl Interpreter {
                     )),
                 }
             },
+            Expr::Cast { expr, ty, span } => {
+                let value = self.eval_expr(expr)?;
+                coerce_to_type(value, ty).map_err(|error| error.located(*span))
+            }
             Expr::Match { scrutinee, arms, span } => {
                 let value = self.eval_expr(scrutinee)?;
                 for arm in arms {
@@ -658,6 +662,91 @@ impl Interpreter {
                 }
                 let minutes = arg_f64(&values, 0, *span)?;
                 Ok(Value::String(format_hm_minutes(minutes)))
+            }
+            "char_at" => {
+                if values.len() != 2 {
+                    return Err(MathlogError::at(
+                        "'char_at' expects exactly two arguments",
+                        *span,
+                    ));
+                }
+                let text = match &values[0] {
+                    Value::String(s) => s,
+                    other => {
+                        return Err(MathlogError::at(
+                            format!(
+                                "'char_at' expects string as first argument, got {}",
+                                other.type_name()
+                            ),
+                            *span,
+                        ))
+                    }
+                };
+                let index = arg_index(&values, 1, *span)?;
+                let ch = text.chars().nth(index).ok_or_else(|| {
+                    MathlogError::at(
+                        format!(
+                            "string index {index} out of bounds for length {}",
+                            text.chars().count()
+                        ),
+                        *span,
+                    )
+                })?;
+                Ok(Value::String(ch.to_string()))
+            }
+            "str_slice" => {
+                if values.len() != 3 {
+                    return Err(MathlogError::at(
+                        "'str_slice' expects exactly three arguments",
+                        *span,
+                    ));
+                }
+                let text = match &values[0] {
+                    Value::String(s) => s,
+                    other => {
+                        return Err(MathlogError::at(
+                            format!(
+                                "'str_slice' expects string as first argument, got {}",
+                                other.type_name()
+                            ),
+                            *span,
+                        ))
+                    }
+                };
+                let start = arg_index(&values, 1, *span)?;
+                let end = arg_index(&values, 2, *span)?;
+                let chars: Vec<char> = text.chars().collect();
+                if start > end || end > chars.len() {
+                    return Err(MathlogError::at(
+                        format!(
+                            "string slice {start}..{end} out of bounds for length {}",
+                            chars.len()
+                        ),
+                        *span,
+                    ));
+                }
+                Ok(Value::String(chars[start..end].iter().collect()))
+            }
+            "str_contains" => {
+                if values.len() != 2 {
+                    return Err(MathlogError::at(
+                        "'str_contains' expects exactly two arguments",
+                        *span,
+                    ));
+                }
+                match (&values[0], &values[1]) {
+                    (Value::String(haystack), Value::String(needle)) => {
+                        Ok(Value::Bool(haystack.contains(needle.as_str())))
+                    }
+                    (left, right) => Err(MathlogError::at(
+                        format!(
+                            "'str_contains' expects (string, string), got ({}, {})",
+                            left.type_name(),
+                            right.type_name()
+                        ),
+                        *span,
+                    )),
+                }
             }
             _ => self.call_function(name, values),
         }
@@ -1356,6 +1445,25 @@ fn arg_f64(values: &[Value], index: usize, span: Span) -> Result<f64> {
         Value::F64(f) => Ok(f),
         other => Err(MathlogError::at(
             format!("expected a number, got {}", other.type_name()),
+            span,
+        )),
+    }
+}
+
+fn arg_index(values: &[Value], index: usize, span: Span) -> Result<usize> {
+    let value = values
+        .get(index)
+        .ok_or_else(|| MathlogError::at("missing argument", span))?;
+    match value {
+        Value::I32(v) if *v >= 0 => Ok(*v as usize),
+        Value::I64(v) if *v >= 0 => Ok(*v as usize),
+        Value::U8(v) => Ok(*v as usize),
+        Value::I32(_) | Value::I64(_) => Err(MathlogError::at(
+            "string index cannot be negative",
+            span,
+        )),
+        other => Err(MathlogError::at(
+            format!("string index must be an integer, got {}", other.type_name()),
             span,
         )),
     }

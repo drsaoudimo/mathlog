@@ -1,4 +1,4 @@
-use mathlog::mir_backend::{build_and_run_c, build_and_run_js, emit_c, emit_js};
+use mathlog::mir_backend::{build_and_run_c, build_and_run_js, build_and_run_rs, emit_c, emit_js, emit_rs};
 use mathlog::{analyze_program, format_diagnostic, mir_of_source, parse, run_source};
 use std::env;
 use std::fs;
@@ -11,9 +11,9 @@ fn usage() {
          \nUsage:\n\
          \x20 mlc check <file.mlog>              semantic/type check\n\
          \x20 mlc mir   <file.mlog>              print Mathlog IR\n\
-         \x20 mlc run   <file.mlog>              execute with the bootstrap interpreter\n\
-         \x20 mlc run   <file.mlog> --target c|js  compile (C/gcc or JS/Node) and run\n\
-         \x20 mlc build <file.mlog> --target c|js [-o dir] [--run]\n\
+         \x20 mlc run   <file.mlog>              execute with the bootstrap interpreter
+                  \x20 mlc run   <file.mlog> --target c|js|rust  compile (C/gcc, JS/Node, Rust/rustc) and run
+                  \x20 mlc build <file.mlog> --target c|js|rust [-o dir] [--run]
          \x20                                       emit artifacts (and run with --run)\n\
          \x20 mlc --help"
     );
@@ -33,6 +33,10 @@ fn run_js(mir: &str) -> Result<String, String> {
 
 fn run_c(mir: &str) -> Result<String, String> {
     build_and_run_c(&emit_c(mir))
+}
+
+fn run_rs(mir: &str) -> Result<String, String> {
+    build_and_run_rs(&emit_rs(mir))
 }
 
 fn main() -> ExitCode {
@@ -133,6 +137,17 @@ fn main() -> ExitCode {
                         ExitCode::FAILURE
                     }
                 }
+            } else if target == "rust" {
+                match run_rs(&mir) {
+                    Ok(output) => {
+                        print!("{output}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(error) => {
+                        eprintln!("{error}");
+                        ExitCode::FAILURE
+                    }
+                }
             } else {
                 match run_c(&mir) {
                     Ok(output) => {
@@ -176,6 +191,40 @@ fn main() -> ExitCode {
                     }
                 }
                 println!("écrit : {dir}/app.js et {dir}/index.html");
+                return ExitCode::SUCCESS;
+            }
+            if target == "rust" {
+                let rs = emit_rs(&mir);
+                fs::write(Path::new(&dir).join("main.rs"), &rs).expect("write main.rs");
+                let ok = Command::new("rustc")
+                    .arg("-O")
+                    .arg(Path::new(&dir).join("main.rs"))
+                    .arg("-o")
+                    .arg(Path::new(&dir).join("app"))
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if !ok {
+                    eprintln!("error: rustc compile failed");
+                    return ExitCode::FAILURE;
+                }
+                if want_run {
+                    match Command::new(Path::new(&dir).join("app")).output() {
+                        Ok(output) => {
+                            print!(
+                                "{}{}",
+                                String::from_utf8_lossy(&output.stdout),
+                                String::from_utf8_lossy(&output.stderr)
+                            );
+                            return ExitCode::SUCCESS;
+                        }
+                        Err(error) => {
+                            eprintln!("error: {error}");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                }
+                println!("écrit : {dir}/main.rs et {dir}/app");
                 return ExitCode::SUCCESS;
             }
             let c = emit_c(&mir);

@@ -34,19 +34,40 @@ cargo run --bin mlrepl
 ## ما هو منفّذ فعلاً
 
 - Lexer مع Source byte spans وتعليقات `//` و`/* */` وتحقق من literals.
-- Parser وAST للدوال، `let`/`let mut`، الشروط، `while`، `return`،
-  `break`/`continue`، المصفوفات، الاستدعاءات والفهرسة.
+- Parser وAST للدوال، `let`/`let mut`، الشروط، `while`، `for`/`foreach`، `return`،
+  `break`/`continue`، المصفوفات، إسناد عناصر المصفوفة (`a[i] = v`)،
+  `struct`/`enum`/`match` (مع استخراج payload)، الاستدعاءات والفهرسة.
 - Semantic Analysis: جمع توقيعات الدوال، كشف التكرار مع موقع التعريف السابق،
   التحقق من سياق `return` و`break` و`continue`، و`always_returns` Conservative
   للدوال التي تصرّح بنوع عائد.
-- Type Checker: نطاقات ورموز، أنواع Expressions، Arrays متجانسة، استدعاءات,
-  تحويلات محققة، وقواعد Numeric promotion ومنع الخلط الضمني Integer/Float.
+- Type Checker: نطاقات ورموز، أنواع Expressions، Arrays متجانسة، استدعاءات،
+  تحويلات محققة، فحص `struct`/`enum`/`match`، وقواعد Numeric promotion ومنع
+  الخلط الضمني Integer/Float.
 - MIR أولي: Basic Blocks، Operands، Convert، Binary، Call، Array، Index،
-  Branch/Jump/Return، وPhi للمحافظة على Short-circuit لـ `&&` و`||`.
-- مفسّر مع recursion وقراءة المصفوفات و`print` و`print_raw` و`len`.
+  IndexAssign، Struct، Enum، Field، FieldAssign، EnumTest، Branch/Jump/Return،
+  وPhi للمحافظة على Short-circuit لـ `&&` و`||`.
+- مفسّر مع recursion وقراءة/تعديل المصفوفات و`print` و`print_raw` و`len`،
+  ودوال السلاسل (`char_at`, `str_slice`, `str_contains`)، بالإضافة إلى دوال
+  رياضية مدمجة (`sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `sqrt`, `abs`,
+  `pi`, `floor`, `ceil`, `round`, `format_hm`).
+- تحويل النوع الصريح `as` (مثل `n as f64` أو `big as i32`) عبر خط الأنابيب كاملاً.
+- استيراد الملفات عبر `use "path/to/file.mlog";` في `load_program` و`mlc` و`mlnative`.
+- أول نواة مكتبة قياسية بلغة Mathlog نفسها في `stdlib/core.mlog`.
+- خطوات أولية نحو Self-hosting: `examples/mini_lexer.mlog`،
+  `examples/mini_parser.mlog`، و`examples/mini_eval.mlog`.
 - التحقق من integer overflow، القسمة على صفر، وحدود المصفوفة.
+- إعلان `module name;` يُحلَّل ويُخزَّن في `Program.module` (كإعلان اسمي فقط حالياً).
 - تدقيق A1 لـ Gram وtrace وdeterminant وrank/nullity وcharacteristic
   polynomial باستخدام حساب صحيح محقّق.
+
+## الأدوات التنفيذية (`src/bin/`)
+
+- `mlc` (`src/bin/mlc.rs`): واجهة سطر الأوامر (`check` / `mir` / `run`).
+- `mlrepl` (`src/bin/mlrepl.rs`): REPL تفاعلي يحتفظ بالتعاريف بين الأسطر.
+- `mlnative` (`src/bin/mlnative.rs`): Backend تجريبي يحوّل MIR النصي إلى C ثم
+  `gcc` (غير مصرّح به كـ `[[bin]]` في `Cargo.toml`).
+- `mlwasm` (`src/bin/mlwasm.rs`): نقطة دخول تجريبية لـ WASM (`ml_run`)
+  (غير مصرّح بها في `Cargo.toml`).
 
 ## الدلالات الأولية
 
@@ -84,11 +105,12 @@ cargo run --bin mljs -- build examples/hello.mlog -o build/hello-web
 
 ## ما لم يُنفّذ بعد
 
-LLVM Backend، Self-hosting، Ownership/Borrow Checker الكامل، تخزين Struct/Enum/Match
-في MIR (المفسّر يدعمهما)، Generics، Async، Macros، FFI، AI/Game runtimes، LSP،
-Debugger وDWARF ما زالت خارج هذه البداية. Modules و`use` غير منفّذين بعد.
-لم يكتمل optimizer ولا lowering إلى LLVM. تجميع عدة أخطاء في Diagnostic واحد
-لا يزال لاحقاً.
+LLVM Backend، Self-hosting الكامل (توجد نماذج أولية فقط في `examples/mini_*.mlog`)،
+Ownership/Borrow Checker الكامل، تخزين Struct/Enum/Match في MIR (المفسّر يدعمهما)،
+Generics، Async، Macros، FFI، AI/Game runtimes، LSP، Debugger وDWARF ما زالت خارج
+هذه البداية. نظام الوحدات متعددة الملفات ما زال بدائياً (`use "path";` يضمّ الملف
+نصياً، وإعلان `module name;` يُحلَّل اسمياً فقط). لم يكتمل optimizer ولا lowering
+إلى LLVM. تجميع عدة أخطاء في Diagnostic واحد لا يزال لاحقاً.
 
 ## A1 reference policy
 
