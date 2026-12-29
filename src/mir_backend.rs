@@ -1313,6 +1313,12 @@ function ml_print(v) {
   if (typeof v === "boolean") { ml_out(v ? "true" : "false"); return; }
   ml_out(typeof v === "string" ? v : ml_g(v));
 }
+/* print_raw(x) : sortie sans newline (mêmes règles de formatage que print) */
+function print_raw(v) {
+  var s = (typeof v === "string") ? v : (typeof v === "boolean" ? (v ? "true" : "false") : ml_g(v));
+  if (typeof process !== "undefined" && process.stdout) { process.stdout.write(s); }
+  else { var el = document.getElementById("out"); if (el) { el.textContent += s; } else { console.log(s); } }
+}
 /* builtins mathématiques (le backend C s'appuie sur math.h) */
 var cos = Math.cos, sin = Math.sin, tan = Math.tan, atan = Math.atan, atan2 = Math.atan2,
     pow = Math.pow, abs = Math.abs, exp = Math.exp, log = Math.log, log2 = Math.log2,
@@ -1526,6 +1532,11 @@ impl Backend for JsBackend {
     fn print_stmt(&self, arg: &str, vars: &HashMap<String, String>) -> String {
         let a = translate_expr(arg, vars, self);
         format!("  ml_print({});\n", a)
+    }
+
+    fn print_raw_stmt(&self, arg: &str, vars: &HashMap<String, String>) -> Option<String> {
+        let a = translate_expr(arg, vars, self);
+        Some(format!("  print_raw({a});\n"))
     }
 
     fn type_decls(&self, _defs: &[TypeDef]) -> String {

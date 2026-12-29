@@ -353,4 +353,47 @@ fn mini_lexer_matches_c_backend() {
         String::from_utf8_lossy(&c.stdout),
         "mini_lexer: C backend differs from interpreter"
     );
+
+    // Le backend JS doit aussi gérer print_raw (sortie sans newline).
+    let js = Command::new(mlc)
+        .arg("run")
+        .arg(&example)
+        .arg("--target")
+        .arg("js")
+        .output()
+        .expect("run JS backend");
+    assert!(
+        js.status.success(),
+        "JS backend failed: {}",
+        String::from_utf8_lossy(&js.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&interp.stdout),
+        String::from_utf8_lossy(&js.stdout),
+        "mini_lexer: JS backend differs from interpreter"
+    );
+
+    // C# (.NET) : testé quand un SDK .NET est disponible (sinon skip).
+    let dotnet = Command::new("dotnet").arg("--version").output();
+    if let Ok(out) = dotnet {
+        if out.status.success() {
+            let cs = Command::new(mlc)
+                .arg("run")
+                .arg(&example)
+                .arg("--target")
+                .arg("csharp")
+                .output()
+                .expect("run C# backend");
+            assert!(
+                cs.status.success(),
+                "C# backend failed: {}",
+                String::from_utf8_lossy(&cs.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&interp.stdout),
+                String::from_utf8_lossy(&cs.stdout),
+                "mini_lexer: C# backend differs from interpreter"
+            );
+        }
+    }
 }
