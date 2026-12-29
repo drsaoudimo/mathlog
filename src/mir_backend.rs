@@ -1405,12 +1405,16 @@ fn rs_type(t: &str) -> &'static str {
     }
 }
 
-/// Type Rust d'un champ MIR (string -> String, array<T> -> Vec<...>).
-fn rs_field_type(t: &str) -> String {
+/// Type Rust d'un champ MIR (string -> String, array<T> -> Vec<...>,
+/// struct/enum X -> X). Un nom nu (sans le préfixe `struct `/`enum `) qui
+/// correspond à un type utilisateur connu est aussi déplié : sinon il serait
+/// mal mappé sur `i64` (bug : `inner: Inner` devenait `i64` et le code non
+/// compilable — E0308).
+fn rs_field_type(t: &str, defs: &[TypeDef]) -> String {
     let t = t.trim();
-    if let Some(inner) = t.strip_prefix("array<") {
-        let inner = &inner[inner.find('<').unwrap() + 1..inner.rfind('>').unwrap()];
-        return format!("Vec<{}>", rs_field_type(inner));
+    if t.starts_with("array<") {
+        let inner = &t[t.find('<').unwrap() + 1..t.rfind('>').unwrap()];
+        return format!("Vec<{}>", rs_field_type(inner, defs));
     }
     let bare = bare_type(t);
     match bare {
@@ -1418,6 +1422,7 @@ fn rs_field_type(t: &str) -> String {
         "bool" => "bool".to_string(),
         "f32" | "f64" | "float" | "double" | "f" => "f64".to_string(),
         _ if t.starts_with("struct ") || t.starts_with("enum ") => bare.to_string(),
+        _ if defs.iter().any(|d| d.name == bare) => bare.to_string(),
         _ => "i64".to_string(),
     }
 }
@@ -2226,7 +2231,7 @@ fn max<T: Into<f64>, U: Into<f64>>(a: T, b: U) -> f64 {
                 let fields: Vec<String> = def
                     .fields
                     .iter()
-                    .map(|(f, t)| format!("    pub {}: {},", f, rs_field_type(t)))
+                    .map(|(f, t)| format!("    pub {}: {},", f, rs_field_type(t, &self.defs)))
                     .collect();
                 out.push_str(&format!(
                     "{}\npub struct {} {{\n{}\n}}\n\n",
@@ -3061,5 +3066,32 @@ pub fn run_source_target(source: &str, target: &str) -> Result<String, String> {
         "rust" => build_and_run_rs(&emit_rs(&mir)),
         "c" | "native" => build_and_run_c(&emit_c(&mir)),
         other => Err(format!("cible inconnue: {other} (attendu: c, js ou rust)")),
+    }
+}
+
+#[cfg(test)]
+mod rust_nested_field_type_tests {
+    use super::*;
+
+    // Regression: a nested struct field whose MIR type is the BARE name `Inner`
+    // used to be emitted as `i64` (rs_field_type didn't know user types without
+    // the `struct ` prefix), producing non-compilable Rust (E0308). It must now
+    // resolve to `Inner`.
+    #[test]
+    fn rust_field_type_resolves_bare_struct_name() {
+        let d = parse_type_defs("struct Inner { a: i64, b: i64 }\nstruct Nested { inner: Inner }\n");
+        let nested = d.iter().find(|x| x.name == "Nested").expect("Nested def");
+        // the real MIR stores the nested field type as the bare name `Inner`
+        assert_eq!(nested.fields[0].1, "Inner");
+        // the emitter maps it to `Inner`, not `i64`
+        assert_eq!(rs_field_type("Inner", &d), "Inner");
+        assert_eq!(rs_field_type("struct Inner", &d), "Inner");
+        assert_eq!(rs_field_type("i64", &d), "i64");
+        assert_eq!(rs_field_type("string", &d), "String");
+        assert_eq!(rs_field_type("array<Inner>", &d), "Vec<Inner>");
+
+        let out = RsBackend::new().type_decls(&d);
+        assert!(out.contains("pub inner: Inner"), "got:\n{out}");
+        assert!(!out.contains("pub inner: i64"), "got:\n{out}");
     }
 }
