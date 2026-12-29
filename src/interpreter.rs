@@ -1,7 +1,7 @@
 use crate::ast::{BinaryOp, Expr, Function, Literal, Pattern, Program, Stmt, Type, UnaryOp};
 use crate::error::{MathlogError, Result};
 use crate::span::Span;
-use crate::value::{coerce_like, coerce_to_type, Value};
+use crate::value::{coerce_like, coerce_to_type, Value, SharedArray};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
@@ -357,8 +357,8 @@ impl Interpreter {
                 ..
             } => {
                 let array_value = self.eval_expr(array)?;
-                let items = match array_value {
-                    Value::Array(values) => values,
+                let items = match &array_value {
+                    Value::Array(a) => a.to_vec(),
                     _ => return Err(MathlogError::at("foreach iterates an array", array.span())),
                 };
                 let mut last = Value::Nil;
@@ -430,7 +430,7 @@ impl Interpreter {
                 for element in elements {
                     values.push(self.eval_expr(element)?);
                 }
-                Ok(Value::Array(values))
+                Ok(Value::Array(SharedArray::new(values)))
             }
             Expr::Unary { op, expr, span } => {
                 let value = self.eval_expr(expr)?;
@@ -647,7 +647,7 @@ impl Interpreter {
                     ));
                 }
                 let length = match &values[0] {
-                    Value::Array(values) => values.len(),
+                    Value::Array(a) => a.len(),
                     Value::String(value) => value.chars().count(),
                     other => {
                         return Err(MathlogError::at(
@@ -1012,30 +1012,41 @@ impl Interpreter {
                         span,
                     ));
                 }
-                match &mut binding.value {
-                    Value::Array(vec) => {
-                        let idx = index as usize;
-                        if idx >= vec.len() {
-                            return Err(MathlogError::at(
-                                format!("array index {index} is out of bounds for length {}", vec.len()),
-                                span,
-                            ));
-                        }
-                        let element_ty = vec.first().and_then(|e| e.scalar_type());
-                        let coerced = match element_ty {
-                            Some(ty) => coerce_value(value, &ty, span)?,
-                            None => value,
-                        };
-                        vec[idx] = coerced.clone();
-                        return Ok(coerced);
-                    }
+                let (len, element_ty, unique, cow_vec) = match &binding.value {
+                    Value::Array(a) => (
+                        a.len(),
+                        a.first_type(),
+                        a.unique(),
+                        if a.unique() { None } else { Some(a.to_vec()) },
+                    ),
                     other => {
                         return Err(MathlogError::at(
                             format!("cannot index a value of type {} (not an array)", other.type_name()),
                             span,
                         ))
                     }
+                };
+                let idx = index as usize;
+                if idx >= len {
+                    return Err(MathlogError::at(
+                        format!("array index {index} is out of bounds for length {len}"),
+                        span,
+                    ));
                 }
+                let coerced = match element_ty {
+                    Some(ty) => coerce_value(value, &ty, span)?,
+                    None => value,
+                };
+                if unique {
+                    if let Value::Array(a) = &mut binding.value {
+                        a.write_in_place(idx, coerced.clone());
+                    }
+                } else {
+                    let new_arr = SharedArray::new(cow_vec.expect("shared array vec"));
+                    new_arr.write_in_place(idx, coerced.clone());
+                    binding.value = Value::Array(new_arr);
+                }
+                return Ok(coerced);
             }
         }
         Err(MathlogError::at(format!("undefined variable '{arr_name}'"), span))
@@ -1411,10 +1422,10 @@ fn eval_index(target: Value, index: Value) -> Result<Value> {
         }
     };
     match target {
-        Value::Array(values) => values.get(index).cloned().ok_or_else(|| {
+        Value::Array(a) => a.get(index).ok_or_else(|| {
             MathlogError::new(format!(
                 "array index {index} is out of bounds for length {}",
-                values.len()
+                a.len()
             ))
         }),
         other => Err(MathlogError::new(format!(

@@ -1,6 +1,7 @@
 use crate::ast::Type;
 use crate::error::{MathlogError, Result};
 use std::fmt;
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
@@ -10,10 +11,34 @@ pub enum Value {
     F64(f64),
     Bool(bool),
     String(String),
-    Array(Vec<Value>),
+    Array(SharedArray),
     Struct { name: String, fields: Vec<(String, Value)> },
     Enum { variant: String, payload: Option<Vec<Value>> },
     Nil,
+}
+
+/// Shared, immutable-by-default array with copy-on-write writes.
+/// Reads are O(1) (shared Arc); a write on a uniquely-owned array is O(1) in place,
+/// and on a shared array it clones once and rebinds the owner (preserving value semantics).
+#[derive(Clone, Debug)]
+pub struct SharedArray(Arc<Mutex<Vec<Value>>>);
+
+impl SharedArray {
+    pub fn new(v: Vec<Value>) -> Self { SharedArray(Arc::new(Mutex::new(v))) }
+    pub fn len(&self) -> usize { self.0.lock().unwrap().len() }
+    pub fn first_type(&self) -> Option<Type> { self.0.lock().unwrap().first().and_then(|e| e.scalar_type()) }
+    pub fn unique(&self) -> bool { Arc::strong_count(&self.0) == 1 }
+    pub fn get(&self, i: usize) -> Option<Value> { self.0.lock().unwrap().get(i).cloned() }
+    pub fn to_vec(&self) -> Vec<Value> { self.0.lock().unwrap().to_vec() }
+    pub fn write_in_place(&self, i: usize, v: Value) { self.0.lock().unwrap()[i] = v; }
+    pub fn display_string(&self) -> String {
+        let body = self.0.lock().unwrap().iter().map(Value::display_string).collect::<Vec<_>>().join(", ");
+        format!("[{body}]")
+    }
+}
+
+impl PartialEq for SharedArray {
+    fn eq(&self, o: &Self) -> bool { *self.0.lock().unwrap() == *o.0.lock().unwrap() }
 }
 
 impl Value {
@@ -52,14 +77,7 @@ impl Value {
             Self::F64(value) => value.to_string(),
             Self::Bool(value) => value.to_string(),
             Self::String(value) => value.clone(),
-            Self::Array(values) => {
-                let body = values
-                    .iter()
-                    .map(Self::display_string)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!("[{body}]")
-            }
+            Self::Array(a) => a.display_string(),
             Self::Struct { name, fields } => {
                 let body = fields
                     .iter()
