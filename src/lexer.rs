@@ -376,6 +376,9 @@ impl<'a> Lexer<'a> {
         } else {
             match text.parse::<i64>() {
                 Ok(value) => Ok(TokenKind::Integer(value)),
+                // 9223372036854775808 only makes sense as `-9223372036854775808`
+                // (i64::MIN); the parser rejects it when it is not negated.
+                Err(_) if text.parse::<u64>() == Ok(1u64 << 63) => Ok(TokenKind::Integer(i64::MIN)),
                 Err(_) => Err(MathlogError::at(
                     "integer literal does not fit in i64",
                     Span::new(start, self.pos),

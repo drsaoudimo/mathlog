@@ -104,13 +104,31 @@ pub fn run_program(program: &Program) -> Result<RunResult> {
     // Keep execution behind the same semantic and type-checking front end as
     // `mlc check`; the interpreter remains the bootstrap execution backend.
     let _analysis = analyze_program(program)?;
-    let mut interpreter = Interpreter::new();
-    let value = interpreter.execute_program(program)?;
-    Ok(RunResult {
-        value,
-        output: interpreter.take_output(),
-    })
+    // The tree-walking interpreter recurses on the host stack; run it on a
+    // thread with a generous stack so that deep (but bounded, see
+    // `interpreter::MAX_CALL_DEPTH`) recursion is reported as a Mathlog error
+    // instead of overflowing the native stack.
+    let program = program.clone();
+    let handle = std::thread::Builder::new()
+        .name("mathlog-interpreter".into())
+        .stack_size(INTERPRETER_STACK_BYTES)
+        .spawn(move || -> Result<RunResult> {
+            let mut interpreter = Interpreter::new();
+            let value = interpreter.execute_program(&program)?;
+            Ok(RunResult {
+                value,
+                output: interpreter.take_output(),
+            })
+        })
+        .map_err(|e| MathlogError::new(format!("cannot start interpreter thread: {e}")))?;
+    handle
+        .join()
+        .map_err(|_| MathlogError::new("interpreter thread panicked"))?
 }
+
+/// Stack reserved for the interpreter thread (virtual memory; only touched
+/// pages are committed).
+const INTERPRETER_STACK_BYTES: usize = 512 * 1024 * 1024;
 
 /// Render the MIR of a source file (front end only, no execution).
 pub fn mir_of_source(source: &str) -> Result<String> {
@@ -542,6 +560,146 @@ unexpected '$'
 true
 ";
         assert_eq!(result.output, expected);
+    }
+
+    // ---- régressions du rapport d'audit (16 points) -------------------------
+
+    fn out(src: &str) -> String {
+        run_source(src).unwrap_or_else(|e| panic!("{e}\n{src}")).output
+    }
+    fn err(src: &str) -> String {
+        match run_source(src) {
+            Ok(r) => panic!("expected an error, got output {:?}", r.output),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    #[test]
+    fn audit_01_float_constants_keep_their_decimal_point_in_mir() {
+        let mir = mir_of_source("fn main() -> i32 { let y = 7.0 / 2.0; print(y); return 0; }").unwrap();
+        assert!(mir.contains("7.0 DIVIDE 2.0"), "{mir}");
+        assert!(mir::render_f64(1e20).contains('.'), "{}", mir::render_f64(1e20));
+        assert_eq!(mir::render_f64(0.5), "0.5");
+        let c = mir_backend::emit_c(&mir);
+        assert!(c.contains("7.0") && c.contains("2.0"), "{c}");
+    }
+
+    #[test]
+    fn audit_02_for_loop_variable_has_the_checked_integer_type() {
+        // i32 bounds -> i32 counter -> i32 overflow is reported (as the type checker promised)
+        let e = err("fn main() -> i32 { for i in 0..4 { print(i * 1000000000); } return 0; }");
+        assert!(e.contains("overflow"), "{e}");
+        // i64 bounds -> i64 counter -> 3 * 10^9 is fine
+        assert_eq!(
+            out("fn main() -> i32 { let n: i64 = 4; for i in 0..n { print(i * 1000000000); } return 0; }"),
+            "0\n1000000000\n2000000000\n3000000000\n"
+        );
+    }
+
+    #[test]
+    fn audit_03_parenthesized_conditions_are_plain_grouping() {
+        let src = "fn main() -> i32 { let a = 10; let b = 5; \
+                   if (a % b) == 0 { print(1); } else { print(0); } \
+                   if (a < 20) && (a == 10) { print(2); } \
+                   while (a % b) != 0 { print(99); } \
+                   return 0; }";
+        assert_eq!(out(src), "1\n2\n");
+    }
+
+    #[test]
+    fn audit_04_user_function_shadowing_a_builtin_is_rejected() {
+        let e = err("fn abs(x: i64) -> i64 { return x * 10; } fn main() -> i32 { print(abs(5)); return 0; }");
+        assert!(e.contains("shadows a builtin"), "{e}");
+    }
+
+    #[test]
+    fn audit_05_infinite_recursion_is_a_language_error() {
+        let e = err("fn f(n: i64) -> i64 { return f(n + 1); } fn main() -> i32 { print(f(0)); return 0; }");
+        assert!(e.contains("call depth"), "{e}");
+    }
+
+    #[test]
+    fn audit_06_nan_results_are_domain_errors() {
+        let e = err("fn main() -> i32 { print(sqrt(-1.0)); return 0; }");
+        assert!(e.contains("domain error"), "{e}");
+        let e = err("fn main() -> i32 { print(asin(2.0)); return 0; }");
+        assert!(e.contains("domain error"), "{e}");
+        assert_eq!(out("fn main() -> i32 { print(sqrt(16.0)); return 0; }"), "4\n");
+    }
+
+    #[test]
+    fn audit_07_floor_ceil_round_never_saturate() {
+        let e = err("fn main() -> i32 { print(floor(1e300)); return 0; }");
+        assert!(e.contains("does not fit in i64"), "{e}");
+        assert_eq!(
+            out("fn main() -> i32 { print(floor(2.7)); print(ceil(2.1)); print(round(-2.5)); print(round(2.5)); return 0; }"),
+            "2\n3\n-3\n3\n"
+        );
+    }
+
+    #[test]
+    fn audit_08_format_hm_wraps_negative_and_tiny_values() {
+        assert_eq!(
+            out("fn main() -> i32 { print(format_hm(-30.0)); print(format_hm(-0.001)); print(format_hm(90.0)); print(format_hm(1440.0)); return 0; }"),
+            "23:30\n23:59\n01:30\n00:00\n"
+        );
+    }
+
+    #[test]
+    fn audit_10_match_supports_literal_patterns() {
+        let src = "fn main() -> i32 { let x = 2; \
+                   let n = match x { 1 => 10, 2 => 20, _ => 0 }; print(n); \
+                   let s = match \"b\" { \"a\" => 1, \"b\" => 2, _ => 3 }; print(s); \
+                   let f = match true { true => 1, false => 0 }; print(f); \
+                   let m = match -1 { -1 => 7, _ => 8 }; print(m); \
+                   return 0; }";
+        assert_eq!(out(src), "20\n2\n1\n7\n");
+        let e = err("fn main() -> i32 { let x = 1; let n = match x { \"a\" => 1, _ => 0 }; print(n); return 0; }");
+        assert!(e.contains("literal pattern does not match"), "{e}");
+        let e = err("fn main() -> i32 { let x = 1; let n = match x { 1 => 1 }; print(n); return 0; }");
+        assert!(e.contains("exhaustive"), "{e}");
+    }
+
+    #[test]
+    fn audit_11_match_statement_does_not_require_a_semicolon() {
+        let src = "fn main() -> i32 { let x = 1; match x { 1 => print(1), _ => print(0) } print(2); return 0; }";
+        assert_eq!(out(src), "1\n2\n");
+    }
+
+    #[test]
+    fn audit_12_most_negative_i64_literal() {
+        assert_eq!(
+            out("fn main() -> i32 { let m = -9223372036854775808; print(m); let k = -5; print(k); return 0; }"),
+            "-9223372036854775808\n-5\n"
+        );
+        assert!(run_source("fn main() -> i32 { let m = 9223372036854775808; print(m); return 0; }").is_err());
+    }
+
+    #[test]
+    fn audit_13_explicit_cast_f64_to_integer_truncates() {
+        assert_eq!(
+            out("fn main() -> i32 { let a = 2.9 as i32; print(a); let b = -2.9 as i64; print(b); return 0; }"),
+            "2\n-2\n"
+        );
+        // implicit conversions stay rejected
+        assert!(run_source("fn main() -> i32 { let a: i32 = 2.9; print(a); return 0; }").is_err());
+        let e = err("fn main() -> i32 { let a = 1e300 as i64; print(a); return 0; }");
+        assert!(e.contains("cannot be converted"), "{e}");
+    }
+
+    #[test]
+    fn audit_14_compound_assignment_on_elements_and_fields() {
+        assert_eq!(
+            out("fn main() -> i32 { let mut a = [1, 2]; a[0] += 5; a[1] *= 3; print(a[0]); print(a[1]); return 0; }"),
+            "6\n6\n"
+        );
+    }
+
+    #[test]
+    fn audit_16_for_loop_up_to_i64_max_terminates() {
+        let src = "fn main() -> i32 { let hi: i64 = 9223372036854775807; let lo: i64 = 9223372036854775805; \
+                   let mut n = 0; for i in lo..=hi { n = n + 1; } print(n); return 0; }";
+        assert_eq!(out(src), "3\n");
     }
 
     #[test]

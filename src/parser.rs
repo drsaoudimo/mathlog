@@ -99,7 +99,13 @@ impl Parser {
         }
 
         let expression = self.parse_expression()?;
-        self.expect(TokenKind::Semicolon, "';' after expression")?;
+        // A `match` used as a statement ends with its closing brace; the
+        // semicolon is optional (like `if`/`while` blocks).
+        if matches!(expression, Expr::Match { .. }) {
+            self.consume(&TokenKind::Semicolon);
+        } else {
+            self.expect(TokenKind::Semicolon, "';' after expression")?;
+        }
         Ok(Stmt::Expr(expression))
     }
 
@@ -267,11 +273,9 @@ impl Parser {
 
     fn parse_if(&mut self) -> Result<Stmt> {
         let if_token = self.expect(TokenKind::If, "'if'")?;
-        let parenthesized = self.consume(&TokenKind::LeftParen);
+        // Parentheses are ordinary grouping handled by parse_primary, so
+        // `if (a % b) == 0 {` keeps the whole comparison as the condition.
         let condition = self.parse_expression()?;
-        if parenthesized {
-            self.expect(TokenKind::RightParen, "')' after if condition")?;
-        }
         let (then_branch, then_span) = self.parse_block()?;
         let mut end_span = then_span;
         let else_branch = if self.consume(&TokenKind::Else) {
@@ -297,11 +301,9 @@ impl Parser {
 
     fn parse_while(&mut self) -> Result<Stmt> {
         let while_token = self.expect(TokenKind::While, "'while'")?;
-        let parenthesized = self.consume(&TokenKind::LeftParen);
+        // Parentheses are ordinary grouping handled by parse_primary, so
+        // `if (a % b) == 0 {` keeps the whole comparison as the condition.
         let condition = self.parse_expression()?;
-        if parenthesized {
-            self.expect(TokenKind::RightParen, "')' after while condition")?;
-        }
         let (body, body_span) = self.parse_block()?;
         Ok(Stmt::While {
             condition,
@@ -404,16 +406,25 @@ impl Parser {
             _ => None,
         };
         if let Some(op) = compound {
-            let (name, var_span) = match &target {
-                Expr::Variable { name, span } => (name.clone(), *span),
-                _ => return Err(self.error_here("compound assignment target must be a variable")),
-            };
+            // `x op= v`, `a[i] op= v` and `s.f op= v` desugar to
+            // `target = target op v` (the index/field expression is evaluated
+            // twice, like in the bootstrap interpreter's plain assignment).
+            if !matches!(target, Expr::Variable { .. } | Expr::Index { .. } | Expr::Field { .. }) {
+                return Err(self.error_here(
+                    "compound assignment target must be a variable, an array element or a field",
+                ));
+            }
             self.advance(); // consume the compound operator
             let value = self.parse_assignment()?;
-            let span = var_span.merge(value.span());
-            let rhs = Expr::Binary { op, left: Box::new(target), right: Box::new(value), span };
+            let span = target.span().merge(value.span());
+            let rhs = Expr::Binary {
+                op,
+                left: Box::new(target.clone()),
+                right: Box::new(value),
+                span,
+            };
             return Ok(Expr::Assign {
-                target: Box::new(Expr::Variable { name, span: var_span }),
+                target: Box::new(target),
                 value: Box::new(rhs),
                 span,
             });
@@ -559,6 +570,16 @@ impl Parser {
             let token = self.advance();
             let expression = self.parse_unary()?;
             let span = token.span.merge(expression.span());
+            // `-<integer literal>` is folded into the literal so that the most
+            // negative i64 (whose magnitude does not fit in i64) is writable.
+            if op == UnaryOp::Negate {
+                if let Expr::Literal { value: Literal::Integer(value), .. } = &expression {
+                    return Ok(Expr::Literal {
+                        value: Literal::Integer(value.wrapping_neg()),
+                        span,
+                    });
+                }
+            }
             Ok(Expr::Unary {
                 op,
                 expr: Box::new(expression),
@@ -658,6 +679,43 @@ impl Parser {
     fn parse_pattern(&mut self) -> Result<Pattern> {
         let token = self.peek().clone();
         match &token.kind {
+            // literal patterns: integers, floats, strings, booleans, `-n`
+            TokenKind::Integer(value) => {
+                self.advance();
+                Ok(Pattern::Literal { value: Literal::Integer(*value), span: token.span })
+            }
+            TokenKind::Float(value) => {
+                self.advance();
+                Ok(Pattern::Literal { value: Literal::Float(*value), span: token.span })
+            }
+            TokenKind::String(value) => {
+                self.advance();
+                Ok(Pattern::Literal { value: Literal::String(value.clone()), span: token.span })
+            }
+            TokenKind::True => {
+                self.advance();
+                Ok(Pattern::Literal { value: Literal::Bool(true), span: token.span })
+            }
+            TokenKind::False => {
+                self.advance();
+                Ok(Pattern::Literal { value: Literal::Bool(false), span: token.span })
+            }
+            TokenKind::Minus => {
+                self.advance();
+                let number = self.advance();
+                let span = token.span.merge(number.span);
+                match number.kind {
+                    TokenKind::Integer(value) => Ok(Pattern::Literal {
+                        value: Literal::Integer(value.wrapping_neg()),
+                        span,
+                    }),
+                    TokenKind::Float(value) => Ok(Pattern::Literal {
+                        value: Literal::Float(-value),
+                        span,
+                    }),
+                    _ => Err(MathlogError::at("expected a number after '-' in pattern", number.span)),
+                }
+            }
             TokenKind::Ident(name) if name == "_" => {
                 self.advance();
                 Ok(Pattern::Wildcard { span: token.span })
@@ -714,7 +772,10 @@ impl Parser {
                     })
                 }
             }
-            _ => Err(MathlogError::at("expected a pattern", token.span)),
+            _ => Err(MathlogError::at(
+                "expected a pattern: a literal (1, \"x\", true), `Type.Variant(..)`, a binding name or `_`",
+                token.span,
+            )),
         }
     }
 
@@ -725,10 +786,19 @@ impl Parser {
         let token = self.advance();
         let span = token.span;
         match token.kind {
-            TokenKind::Integer(value) => Ok(Expr::Literal {
-                value: Literal::Integer(value),
-                span,
-            }),
+            TokenKind::Integer(value) => {
+                // the lexer encodes 9223372036854775808 as i64::MIN; it is
+                // only legal right after a unary minus (see parse_unary)
+                let negated = self.current >= 2
+                    && matches!(self.tokens[self.current - 2].kind, TokenKind::Minus);
+                if value == i64::MIN && !negated {
+                    return Err(MathlogError::at("integer literal does not fit in i64", span));
+                }
+                Ok(Expr::Literal {
+                    value: Literal::Integer(value),
+                    span,
+                })
+            }
             TokenKind::Float(value) => Ok(Expr::Literal {
                 value: Literal::Float(value),
                 span,

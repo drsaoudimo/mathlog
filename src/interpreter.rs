@@ -6,6 +6,8 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 
 const MAX_STEPS: usize = 10_000_000;
+/// Profondeur maximale d'appels imbriqués (voir `call_function`).
+pub const MAX_CALL_DEPTH: usize = 1_000;
 
 /// Match a pattern against a runtime value, returning the payload bindings
 /// (or `None` if the pattern does not match).
@@ -16,6 +18,18 @@ fn match_pattern(
     match pattern {
         Pattern::Wildcard { .. } => Ok(Some(Vec::new())),
         Pattern::Binding { name, .. } => Ok(Some(vec![(name.clone(), value.clone())])),
+        Pattern::Literal { value: literal, .. } => {
+            let matched = match (literal, value) {
+                (Literal::Integer(l), Value::I32(v)) => *l == i64::from(*v),
+                (Literal::Integer(l), Value::I64(v)) => l == v,
+                (Literal::Integer(l), Value::U8(v)) => *l == i64::from(*v),
+                (Literal::Float(l), Value::F64(v)) => l == v,
+                (Literal::Bool(l), Value::Bool(v)) => l == v,
+                (Literal::String(l), Value::String(v)) => l == v,
+                _ => false,
+            };
+            Ok(if matched { Some(Vec::new()) } else { None })
+        }
         Pattern::EnumVariant {
             variant,
             bindings,
@@ -85,6 +99,7 @@ pub struct Interpreter {
     scopes: Vec<HashMap<String, Binding>>,
     output: String,
     steps: usize,
+    call_depth: usize,
 }
 
 impl Default for Interpreter {
@@ -102,6 +117,7 @@ impl Interpreter {
             scopes: vec![HashMap::new()],
             output: String::new(),
             steps: 0,
+            call_depth: 0,
         }
     }
 
@@ -295,15 +311,29 @@ impl Interpreter {
                         _ => Err(MathlogError::at("for-loop bounds must be integers", span)),
                     }
                 };
+                // The loop variable keeps the common integer type of its
+                // bounds (i32 for `0..10`, i64 if either bound is i64), exactly
+                // as the type checker infers it.
+                let wide = matches!(start_value, Value::I64(_)) || matches!(end_value, Value::I64(_));
+                let medium = matches!(start_value, Value::I32(_)) || matches!(end_value, Value::I32(_));
+                let make = move |v: i64| -> Value {
+                    if wide {
+                        Value::I64(v)
+                    } else if medium {
+                        Value::I32(v as i32)
+                    } else {
+                        Value::U8(v as u8)
+                    }
+                };
                 let start_i = to_i64(start_value, start.span())?;
                 let end_i = to_i64(end_value, end.span())?;
-                let limit = if *inclusive { end_i } else { end_i - 1 };
+                let limit = if *inclusive { end_i } else { end_i.saturating_sub(1) };
                 let mut counter = start_i;
                 let mut last = Value::Nil;
                 while counter <= limit {
                     self.tick(statement.span())?;
                     self.scopes.push(HashMap::new());
-                    self.define(var, Value::I64(counter), false, statement.span())?;
+                    self.define(var, make(counter), false, statement.span())?;
                     let flow = self.exec_block(body)?;
                     self.scopes.pop();
                     match flow {
@@ -312,7 +342,11 @@ impl Interpreter {
                         Flow::Break => break,
                         Flow::Return(value) => return Ok(Flow::Return(value)),
                     }
-                    counter += 1;
+                    // #16: `for i in a..=i64::MAX` must stop instead of overflowing
+                    match counter.checked_add(1) {
+                        Some(next) => counter = next,
+                        None => break,
+                    }
                 }
                 Ok(Flow::Normal(last))
             }
@@ -473,6 +507,18 @@ impl Interpreter {
             },
             Expr::Cast { expr, ty, span } => {
                 let value = self.eval_expr(expr)?;
+                // explicit `as`: f64 -> integer truncates toward zero
+                if let (Value::F64(f), Type::I32 | Type::I64 | Type::U8) = (&value, ty) {
+                    let truncated = f.trunc();
+                    if !f.is_finite() || truncated < -9.223_372_036_854_775_808e18 || truncated >= 9.223_372_036_854_775_808e18 {
+                        return Err(MathlogError::at(
+                            format!("{f} cannot be converted to {}", ty.name()),
+                            *span,
+                        ));
+                    }
+                    return coerce_to_type(Value::I64(truncated as i64), ty)
+                        .map_err(|error| error.located(*span));
+                }
                 coerce_to_type(value, ty).map_err(|error| error.located(*span))
             }
             Expr::Match { scrutinee, arms, span } => {
@@ -630,6 +676,14 @@ impl Interpreter {
                     "abs" => x.abs(),
                     _ => x.sqrt(),
                 };
+                // #6: `sqrt(-1)`, `asin(2)`… produce NaN in IEEE arithmetic; the
+                // language reports a domain error instead of printing "NaN".
+                if result.is_nan() {
+                    return Err(MathlogError::at(
+                        format!("'{name}({x})' is undefined (domain error)"),
+                        *span,
+                    ));
+                }
                 Ok(Value::F64(result))
             }
             "pi" => {
@@ -651,6 +705,13 @@ impl Interpreter {
                     "ceil" => x.ceil(),
                     _ => x.round(),
                 };
+                // #7: `as i64` saturates silently; report values outside i64.
+                if !f64_fits_i64(result) {
+                    return Err(MathlogError::at(
+                        format!("'{name}({x})' result does not fit in i64"),
+                        *span,
+                    ));
+                }
                 Ok(Value::I64(result as i64))
             }
             "format_hm" => {
@@ -786,9 +847,19 @@ impl Interpreter {
             );
         }
 
+        // #5: unbounded recursion must surface as a language error, not as a
+        // native stack overflow that kills the process.
+        if self.call_depth >= MAX_CALL_DEPTH {
+            return Err(MathlogError::at(
+                format!("maximum call depth ({MAX_CALL_DEPTH}) exceeded in '{name}' (infinite recursion?)"),
+                function.span,
+            ));
+        }
+        self.call_depth += 1;
         self.scopes.push(bindings);
         let result = self.exec_block(&function.body);
         self.scopes.pop();
+        self.call_depth -= 1;
         let flow = result?;
         match flow {
             Flow::Return(value) => {
@@ -1470,12 +1541,18 @@ fn arg_index(values: &[Value], index: usize, span: Span) -> Result<usize> {
 }
 
 /// Format minutes-since-midnight as a zero-padded 24-hour "HH:MM" string.
+/// #8: travaille en minutes entières (floor) puis réduit modulo 1440 ; ainsi
+/// `-0.001` donne `23:59` et non `24:00`, et le résultat est identique dans
+/// l'interpréteur et dans les backends C/JS/Rust.
 fn format_hm_minutes(minutes: f64) -> String {
-    let mut m = minutes % 1440.0;
-    if m < 0.0 {
-        m += 1440.0;
-    }
-    let hours = (m / 60.0).floor() as i64;
-    let mins = (m % 60.0).floor() as i64;
-    format!("{:02}:{:02}", hours, mins)
+    let whole = minutes.floor();
+    let total = if f64_fits_i64(whole) { whole as i64 } else { 0 };
+    let m = total.rem_euclid(1440);
+    format!("{:02}:{:02}", m / 60, m % 60)
+}
+
+/// Vrai si `value` est fini et représentable exactement dans la plage i64
+/// (`[-2^63, 2^63)`), c'est-à-dire si `value as i64` ne sature pas.
+pub fn f64_fits_i64(value: f64) -> bool {
+    value.is_finite() && value >= -9_223_372_036_854_775_808.0 && value < 9_223_372_036_854_775_808.0
 }

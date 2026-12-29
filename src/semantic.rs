@@ -27,6 +27,13 @@ pub fn analyze(program: &Program) -> Result<SemanticInfo> {
     Ok(analyzer.info)
 }
 
+/// Noms résolus avant les fonctions utilisateur par l'interpréteur, le
+/// vérificateur de types et les backends (voir `eval_call` / `check_call`).
+pub const BUILTIN_FUNCTIONS: &[&str] = &[
+    "abs", "acos", "asin", "atan", "ceil", "char_at", "cos", "floor", "format_hm", "len", "pi",
+    "print", "print_raw", "round", "sin", "sqrt", "str_contains", "str_slice", "tan",
+];
+
 #[derive(Default)]
 struct SemanticAnalyzer {
     info: SemanticInfo,
@@ -40,6 +47,15 @@ impl SemanticAnalyzer {
             let Stmt::Function(function) = statement else {
                 continue;
             };
+            if BUILTIN_FUNCTIONS.contains(&function.name.as_str()) {
+                return Err(MathlogError::at(
+                    format!(
+                        "function '{}' shadows a builtin; builtins are resolved first, so this definition would never be called — pick another name",
+                        function.name
+                    ),
+                    function.span,
+                ));
+            }
             if let Some(previous) = self.info.functions.get(&function.name) {
                 return Err(MathlogError::at(
                     format!(

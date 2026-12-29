@@ -84,3 +84,23 @@ fn web_index_html_refers_to_app_js() {
     assert!(html.contains("<script src=\"app.js\">"));
     assert!(Path::new(&dir.join("app.js")).exists());
 }
+
+#[test]
+fn audit_regressions_match_across_backends() {
+    // points 1, 7, 8, 10 du rapport d'audit : même sortie partout
+    let src = "fn main() -> i32 { \
+        let y = 7.0 / 2.0; print(y); \
+        print(floor(2.7)); print(ceil(2.1)); print(round(-2.5)); print(round(2.5)); \
+        print(format_hm(-30.0)); print(format_hm(-0.001)); print(format_hm(90.0)); \
+        let x = 2; let n = match x { 1 => 10, 2 => 20, _ => 0 }; print(n); \
+        return 0; }";
+    let expected = mathlog::run_source(src).expect("interpreter").output;
+    assert_eq!(expected, "3.5\n2\n3\n-3\n3\n23:30\n23:59\n01:30\n20\n");
+    let mir = mathlog::mir_of_source(src).expect("MIR");
+    let c = mathlog::mir_backend::build_and_run_c(&mathlog::mir_backend::emit_c(&mir)).expect("C");
+    assert_eq!(expected, c, "native C backend differs");
+    let js = mathlog::mir_backend::build_and_run_js(&mathlog::mir_backend::emit_js(&mir)).expect("JS");
+    assert_eq!(expected, js, "JS backend differs");
+    let rust = mathlog::mir_backend::build_and_run_rs(&mathlog::mir_backend::emit_rs(&mir)).expect("Rust");
+    assert_eq!(expected, rust, "Rust backend differs");
+}
