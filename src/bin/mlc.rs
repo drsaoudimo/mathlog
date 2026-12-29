@@ -12,8 +12,8 @@ fn usage() {
          \x20 mlc check <file.mlog>              semantic/type check\n\
          \x20 mlc mir   <file.mlog>              print Mathlog IR\n\
          \x20 mlc run   <file.mlog>              execute with the bootstrap interpreter
-                  \x20 mlc run   <file.mlog> --target c|js|rust  compile (C/gcc, JS/Node, Rust/rustc) and run
-                  \x20 mlc build <file.mlog> --target c|js|rust [-o dir] [--run]
+                  \x20 mlc run   <file.mlog> --target c|js|rust|wasm  compile (C/gcc, JS/Node, Rust/rustc, wasm) and run
+                  \x20 mlc build <file.mlog> --target c|js|rust|wasm [-o dir] [--run]
          \x20                                       emit artifacts (and run with --run)\n\
          \x20 mlc --help"
     );
@@ -37,6 +37,117 @@ fn run_c(mir: &str) -> Result<String, String> {
 
 fn run_rs(mir: &str) -> Result<String, String> {
     build_and_run_rs(&emit_rs(mir))
+}
+
+/// The wasm entry point lives in `src/bin/mlwasm.rs`; it is reused verbatim as
+/// the cdylib library of a throwaway crate that depends on this package, so the
+/// browser target cannot drift from the interpreter.
+fn wasm_crate_source() -> String {
+    let entry = fs::read_to_string(format!("{}/src/bin/mlwasm.rs", env!("CARGO_MANIFEST_DIR")))
+        .expect("read src/bin/mlwasm.rs");
+    format!(
+        "{entry}\n\n#[no_mangle]\npub extern \"C\" fn ml_alloc(len: usize) -> *mut u8 {{\n    unsafe {{\n        std::alloc::alloc(std::alloc::Layout::from_size_align(len.max(1), 1).unwrap())\n    }}\n}}\n"
+    )
+}
+
+fn build_wasm(source_dir: &str) -> Result<String, String> {
+    let crate_dir = Path::new(source_dir).join(".wasmcrate");
+    fs::create_dir_all(crate_dir.join("src")).map_err(|e| e.to_string())?;
+    fs::write(
+        crate_dir.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"mlwasm\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\nmathlog = {{ path = \"{}\" }}\n",
+            env!("CARGO_MANIFEST_DIR")
+        ),
+    )
+    .map_err(|e| e.to_string())?;
+    fs::write(crate_dir.join("src/lib.rs"), wasm_crate_source()).map_err(|e| e.to_string())?;
+    let status = Command::new("cargo")
+        .current_dir(&crate_dir)
+        .args(["build", "--target", "wasm32-unknown-unknown", "--release", "--quiet"])
+        .status()
+        .map_err(|e| format!("cannot run cargo: {e}"))?;
+    if !status.success() {
+        return Err("wasm build failed".to_string());
+    }
+    let built = crate_dir.join("target/wasm32-unknown-unknown/release/mlwasm.wasm");
+    let dest = Path::new(source_dir).join("mathlog.wasm");
+    fs::copy(&built, &dest).map_err(|e| e.to_string())?;
+    Ok(dest.display().to_string())
+}
+
+fn js_json_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn wasm_app_js(source: &str) -> String {
+    format!(
+        "const SOURCE = {};\n\
+         const bytes = await (await fetch('mathlog.wasm')).arrayBuffer();\n\
+         const {{ instance }} = await WebAssembly.instantiate(bytes, {{}});\n\
+         const ex = instance.exports;\n\
+         const cap = 1 << 20;\n\
+         const inPtr = ex.ml_alloc(SOURCE.length + 1);\n\
+         new Uint8Array(ex.memory.buffer, inPtr, SOURCE.length).set(new TextEncoder().encode(SOURCE));\n\
+         const outPtr = ex.ml_alloc(cap);\n\
+         const n = ex.ml_run(inPtr, SOURCE.length, outPtr, cap);\n\
+         document.getElementById('out').textContent = n >= 0\n\
+             ? new TextDecoder().decode(new Uint8Array(ex.memory.buffer, outPtr, n))\n\
+             : 'error: output buffer too small';\n",
+        js_json_string(source)
+    )
+}
+
+fn run_wasm_node(source: &str, wasm: &str) -> Result<String, String> {
+    let dir = env::temp_dir().join(format!("mathlog-wasm-{}", std::process::id()));
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let runner = dir.join("run.js");
+    fs::write(
+        &runner,
+        format!(
+            "const fs = require('fs');\n\
+             const bytes = fs.readFileSync({});\n\
+             const src = fs.readFileSync({});\n\
+             (async () => {{\n\
+             \x20 const {{ instance }} = await WebAssembly.instantiate(bytes, {{}});\n\
+             \x20 const ex = instance.exports;\n\
+             \x20 const cap = 1 << 20;\n\
+             \x20 const inPtr = ex.ml_alloc(src.length + 1);\n\
+             \x20 new Uint8Array(ex.memory.buffer, inPtr, src.length).set(src);\n\
+             \x20 const outPtr = ex.ml_alloc(cap);\n\
+             \x20 const n = ex.ml_run(inPtr, src.length, outPtr, cap);\n\
+             \x20 if (n < 0) {{ console.error('ml_run returned ' + n); process.exit(1); }}\n\
+             \x20 process.stdout.write(Buffer.from(new Uint8Array(ex.memory.buffer, outPtr, n)).toString());\n\
+             }})().catch(e => {{ console.error(e); process.exit(1); }});\n",
+            js_json_string(wasm),
+            js_json_string(source)
+        ),
+    )
+    .map_err(|e| e.to_string())?;
+    let output = Command::new("node")
+        .arg(&runner)
+        .output()
+        .map_err(|e| format!("cannot run node: {e}"))?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
 fn main() -> ExitCode {
@@ -148,6 +259,26 @@ fn main() -> ExitCode {
                         ExitCode::FAILURE
                     }
                 }
+            } else if target == "wasm" {
+                let tmp = env::temp_dir().join(format!("mathlog-wasm-run-{}", std::process::id()));
+                let _ = fs::remove_dir_all(&tmp);
+                let wasm = match build_wasm(tmp.to_str().unwrap_or("mathlog-wasm-run")) {
+                    Ok(wasm) => wasm,
+                    Err(error) => {
+                        eprintln!("error: {error}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                match run_wasm_node(&path, &wasm) {
+                    Ok(output) => {
+                        print!("{output}");
+                        return ExitCode::SUCCESS;
+                    }
+                    Err(error) => {
+                        eprintln!("error: {error}");
+                        return ExitCode::FAILURE;
+                    }
+                }
             } else {
                 match run_c(&mir) {
                     Ok(output) => {
@@ -225,6 +356,39 @@ fn main() -> ExitCode {
                     }
                 }
                 println!("écrit : {dir}/main.rs et {dir}/app");
+                return ExitCode::SUCCESS;
+            }
+            if target == "wasm" {
+                let wasm = match build_wasm(&dir) {
+                    Ok(wasm) => wasm,
+                    Err(error) => {
+                        eprintln!("error: {error}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                fs::write(Path::new(&dir).join("app.js"), wasm_app_js(&source))
+                    .expect("write app.js");
+                let html = format!(
+                    "<!doctype html>\n<meta charset=\"utf-8\">\n<title>Mathlog — {}</title>\n\
+                     <style>body{{font-family:system-ui;margin:2rem}}pre{{background:#111;color:#eee;\n\
+                     padding:1rem;border-radius:8px;min-height:12rem;white-space:pre-wrap}}</style>\n\
+                     <h1>Mathlog</h1>\n<pre id=\"out\"></pre>\n<script type=\"module\" src=\"app.js\"></script>\n",
+                    trim_ext(&path)
+                );
+                fs::write(Path::new(&dir).join("index.html"), html).expect("write index.html");
+                if want_run {
+                    match run_wasm_node(&path, &wasm) {
+                        Ok(output) => {
+                            print!("{output}");
+                            return ExitCode::SUCCESS;
+                        }
+                        Err(error) => {
+                            eprintln!("error: {error}");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                }
+                println!("écrit : {dir}/mathlog.wasm, app.js et index.html");
                 return ExitCode::SUCCESS;
             }
             let c = emit_c(&mir);
