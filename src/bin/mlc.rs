@@ -1,5 +1,5 @@
 use mathlog::mir_backend::{build_and_run_c, build_and_run_js, build_and_run_rs, emit_c, emit_js, emit_rs};
-use mathlog::{analyze_program, format_diagnostic, mir_of_source, parse, run_source};
+use mathlog::{analyze_program, format_diagnostic, load_program, run_program};
 use std::env;
 use std::fs;
 use std::path::Path;
@@ -201,8 +201,16 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let mir = match mir_of_source(&source) {
-        Ok(m) => m,
+    // `load_program` expands `use "path";` imports before analysis
+    let program = match load_program(&path) {
+        Ok(p) => p,
+        Err(error) => {
+            eprintln!("{}", format_diagnostic(&source, &error));
+            return ExitCode::FAILURE;
+        }
+    };
+    let mir = match analyze_program(&program) {
+        Ok(analysis) => analysis.mir.render(),
         Err(error) => {
             eprintln!("{}", format_diagnostic(&source, &error));
             return ExitCode::FAILURE;
@@ -210,16 +218,10 @@ fn main() -> ExitCode {
     };
 
     match cmd {
-        "check" => match parse(&source).and_then(|program| analyze_program(&program)) {
-            Ok(_) => {
-                println!("ok: {path}");
-                ExitCode::SUCCESS
-            }
-            Err(error) => {
-                eprintln!("{}", format_diagnostic(&source, &error));
-                ExitCode::FAILURE
-            }
-        },
+        "check" => {
+            println!("ok: {path}");
+            ExitCode::SUCCESS
+        }
         "mir" => {
             print!("{mir}");
             ExitCode::SUCCESS
@@ -227,7 +229,7 @@ fn main() -> ExitCode {
         "run" => {
             // sans --target, `run` utilise l'interpréteur (comportement d'origine)
             if !target_set {
-                match run_source(&source) {
+                match run_program(&program) {
                     Ok(result) => {
                         print!("{}", result.output);
                         ExitCode::SUCCESS

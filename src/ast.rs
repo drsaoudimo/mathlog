@@ -174,6 +174,8 @@ impl Type {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Pattern {
     Wildcard { span: Span },
+    /// Matches a literal value: `1 => ...`, `"x" => ...`, `true => ...`, `-1 => ...`.
+    Literal { value: Literal, span: Span },
     /// Binds the whole scrutinee to `name` (catch-all fallback).
     Binding { name: String, span: Span },
     /// Matches `Type.Variant`, optionally binding payload elements to names.

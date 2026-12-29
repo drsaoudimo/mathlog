@@ -585,8 +585,13 @@ impl TypeChecker<'_> {
             Expr::Cast { expr, ty, span } => {
                 let source_type = self.check_expr(expr)?;
                 let target_type = self.resolve_type(ty, *span)?;
-                ensure_convertible(&source_type, &target_type)
-                    .map_err(|error| error.located(*span))?;
+                // an explicit `as` additionally allows f64 -> integer
+                // (truncation toward zero, range-checked at run time)
+                let float_to_integer = source_type.is_float() && target_type.is_integer();
+                if !float_to_integer {
+                    ensure_convertible(&source_type, &target_type)
+                        .map_err(|error| error.located(*span))?;
+                }
                 target_type
             }
             Expr::Match { scrutinee, arms, span } => {
@@ -605,6 +610,26 @@ impl TypeChecker<'_> {
                         Pattern::Binding { name, .. } => {
                             self.define(name, scrutinee_type.clone(), false, arm.span)?;
                             has_catch_all = true;
+                        }
+                        Pattern::Literal { value, span: pattern_span } => {
+                            let ok = match value {
+                                Literal::Integer(_) => scrutinee_type.is_integer(),
+                                Literal::Float(_) => scrutinee_type.is_float(),
+                                Literal::Bool(_) => scrutinee_type == ValueType::Bool,
+                                Literal::String(_) => scrutinee_type == ValueType::String,
+                            } || scrutinee_type == ValueType::Unknown;
+                            if !ok {
+                                return Err(MathlogError::at(
+                                    format!(
+                                        "literal pattern does not match scrutinee type {}",
+                                        scrutinee_type.name()
+                                    ),
+                                    *pattern_span,
+                                ));
+                            }
+                            if let Literal::Bool(b) = value {
+                                covered.push(format!("bool.{b}"));
+                            }
                         }
                         Pattern::EnumVariant { type_name, variant, bindings, .. } => {
                             let payload = self.enum_variant(type_name, variant).ok_or_else(|| {
@@ -665,10 +690,16 @@ impl TypeChecker<'_> {
                         }
                     }
                 } else if !has_catch_all {
-                    return Err(MathlogError::at(
-                        "match must be exhaustive: add a wildcard '_' or binding",
-                        *span,
-                    ));
+                    // `true`/`false` literal arms cover a bool scrutinee
+                    let bool_covered = scrutinee_type == ValueType::Bool
+                        && covered.iter().any(|c| c == "bool.true")
+                        && covered.iter().any(|c| c == "bool.false");
+                    if !bool_covered {
+                        return Err(MathlogError::at(
+                            "match must be exhaustive: add a wildcard '_' or binding",
+                            *span,
+                        ));
+                    }
                 }
                 result_type.unwrap_or(ValueType::Unknown)
             }

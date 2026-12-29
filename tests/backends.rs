@@ -97,3 +97,72 @@ fn web_index_html_refers_to_app_js() {
     assert!(html.contains("<script src=\"app.js\">"));
     assert!(Path::new(&dir.join("app.js")).exists());
 }
+
+#[test]
+fn audit_regressions_match_across_backends() {
+    // points 1, 7, 8, 10 du rapport d'audit : même sortie partout
+    let src = "fn main() -> i32 { \
+        let y = 7.0 / 2.0; print(y); \
+        print(floor(2.7)); print(ceil(2.1)); print(round(-2.5)); print(round(2.5)); \
+        print(format_hm(-30.0)); print(format_hm(-0.001)); print(format_hm(90.0)); \
+        let x = 2; let n = match x { 1 => 10, 2 => 20, _ => 0 }; print(n); \
+        return 0; }";
+    let expected = mathlog::run_source(src).expect("interpreter").output;
+    assert_eq!(expected, "3.5\n2\n3\n-3\n3\n23:30\n23:59\n01:30\n20\n");
+    let mir = mathlog::mir_of_source(src).expect("MIR");
+    let c = mathlog::mir_backend::build_and_run_c(&mathlog::mir_backend::emit_c(&mir)).expect("C");
+    assert_eq!(expected, c, "native C backend differs");
+    let js = mathlog::mir_backend::build_and_run_js(&mathlog::mir_backend::emit_js(&mir)).expect("JS");
+    assert_eq!(expected, js, "JS backend differs");
+    let rust = mathlog::mir_backend::build_and_run_rs(&mathlog::mir_backend::emit_rs(&mir)).expect("Rust");
+    assert_eq!(expected, rust, "Rust backend differs");
+}
+
+#[test]
+fn short_circuit_phis_copy_from_every_predecessor() {
+    // régression web/scicalc : `c == " " || c == "\t"` renvoyait toujours true
+    // en JS car la copie de phi du dernier prédécesseur n'était pas émise.
+    let numeric = "fn both(a: i64, b: i64) -> bool { return a > 0 && b > 0; } \
+                   fn either(a: i64, b: i64) -> bool { return a > 0 || b > 0; } \
+                   fn main() -> i32 { \
+                     print(both(1, 1)); print(both(1, 0)); print(both(0, 1)); \
+                     print(either(0, 0)); print(either(0, 1)); print(either(1, 0)); \
+                     let mut i = 0; while i < 10 && i != 3 { i = i + 1; } print(i); \
+                     return 0; }";
+    let expected = mathlog::run_source(numeric).expect("interpreter").output;
+    assert_eq!(expected, "true\nfalse\nfalse\nfalse\ntrue\ntrue\n3\n");
+    let mir = mathlog::mir_of_source(numeric).expect("MIR");
+    let js = mathlog::mir_backend::build_and_run_js(&mathlog::mir_backend::emit_js(&mir)).expect("JS");
+    assert_eq!(expected, js, "JS backend differs");
+    let c = mathlog::mir_backend::build_and_run_c(&mathlog::mir_backend::emit_c(&mir)).expect("C");
+    assert_eq!(expected, c, "native C backend differs");
+    let rust = mathlog::mir_backend::build_and_run_rs(&mathlog::mir_backend::emit_rs(&mir)).expect("Rust");
+    assert_eq!(expected, rust, "Rust backend differs");
+
+    // la cible web (JS) compare aussi des chaînes
+    let strings = "fn is_space(c: string) -> bool { return c == \" \" || c == \"\\t\"; } \
+                   fn main() -> i32 { \
+                     print(is_space(\"\")); print(is_space(\" \")); print(is_space(\"\\t\")); print(is_space(\"x\")); \
+                     return 0; }";
+    let expected = mathlog::run_source(strings).expect("interpreter").output;
+    assert_eq!(expected, "false\ntrue\ntrue\nfalse\n");
+    let mir = mathlog::mir_of_source(strings).expect("MIR");
+    let js = mathlog::mir_backend::build_and_run_js(&mathlog::mir_backend::emit_js(&mir)).expect("JS");
+    assert_eq!(expected, js, "JS backend differs on strings");
+}
+
+#[test]
+fn analyze_phis_handles_trailing_semicolon() {
+    let blocks = vec![
+        ("block0".to_string(), vec!["branch %0, block2, block1;".to_string()]),
+        ("block1".to_string(), vec!["%2: bool = %c EQUAL \"x\";".to_string(), "jump block2;".to_string()]),
+        (
+            "block2".to_string(),
+            vec!["%1: bool = phi [true @block0, %2 @block1];".to_string(), "return %1;".to_string()],
+        ),
+    ];
+    let (map, _) = mathlog::mir_backend::analyze_phis(&blocks);
+    assert_eq!(map.get("block0").map(|v| v.len()), Some(1));
+    assert_eq!(map.get("block1").map(|v| v.len()), Some(1), "last predecessor lost: {map:?}");
+    assert_eq!(map["block1"][0].2, "%2");
+}

@@ -127,8 +127,12 @@ pub fn analyze_phis(
                 Some((n, t)) => (n.trim().to_string(), t.trim().to_string()),
                 None => (lhs.to_string(), "f64".to_string()),
             };
+            // la ligne se termine par `];` : retirer le `;` AVANT le `]`, sinon
+            // le dernier prédécesseur devient `block1];` et sa copie de phi
+            // n'est jamais émise (variable lue non initialisée -> `a || b`
+            // faux, boucles infinies dans le JS généré).
             let phi = match expr.strip_prefix("phi [") {
-                Some(p) => p.trim_end_matches(']').trim(),
+                Some(p) => p.trim().trim_end_matches(';').trim().trim_end_matches(']').trim(),
                 None => continue,
             };
             temps.insert(name.clone());
@@ -615,13 +619,14 @@ fn find_op(expr: &str, op: &str) -> Option<usize> {
 
 /// Opérateurs MIR, du plus long au plus court (NOTEQUAL ne doit pas être
 /// coupé en NOT + EQUAL).
-const OPS: [(&str, &str); 13] = [
+const OPS: [(&str, &str); 14] = [
     ("MULTIPLY", "*"),
     ("DIVIDE", "/"),
     ("REMAINDER", "%"),
     ("SUBTRACT", "-"),
     ("ADD", "+"),
     ("LESSEQUAL", "<="),
+    ("GREATEREQUAL", ">="),
     ("LESS", "<"),
     ("GREATER", ">"),
     ("NOTEQUAL", "!="),
@@ -647,18 +652,47 @@ impl Backend for CBackend {
          \x20   memcpy(r, a, la); memcpy(r + la, b, lb + 1);\n\
          \x20   return r;\n\
          \x20 }\n\n\
-         static void print(double v) { if (v == (double)(long long)v && fabs(v) < 1e15) printf(\"%lld\\n\", (long long)v); else printf(\"%g\\n\", v); }
-
-         /* format_hm: minutes depuis minuit -> \"HH:MM\" (comme l'interpréteur) */\n\
+         static void print(double v) { if (fabs(v) < 1e15 && v == floor(v)) printf(\"%lld\\n\", (long long)v); else printf(\"%g\\n\", v); }\n\n\
+         /* NaN = erreur de domaine (comme l'interpréteur) */\n\
+         static double ml_dom(double v, const char* fn) {\n\
+         \x20   if (isnan(v)) { fprintf(stderr, \"error: '%s' is undefined (domain error)\\n\", fn); exit(1); }\n\
+         \x20   return v;\n\
+         \x20 }\n\
+         /* floor/ceil/round renvoient un i64 : jamais de saturation silencieuse */\n\
+         static long long ml_to_i64(double r, const char* fn) {\n\
+         \x20   if (!(r >= -9223372036854775808.0 && r < 9223372036854775808.0)) { fprintf(stderr, \"error: '%s' result does not fit in i64\\n\", fn); exit(1); }\n\
+         \x20   return (long long)r;\n\
+         \x20 }\n\
+         /* format_hm: minutes entières (floor) depuis minuit, modulo euclidien -> \"HH:MM\" */\n\
          static const char* format_hm(double minutes) {\n\
-         \x20   long long m = (long long)minutes % 1440;\n\
+         \x20   long long m = ml_to_i64(floor(minutes), \"format_hm\") % 1440;\n\
          \x20   if (m < 0) m += 1440;\n\
          \x20   long long h = m / 60, mi = m % 60;\n\
          \x20   char* b = (char*)malloc(16);\n\
          \x20   if (!b) return \"\";\n\
          \x20   snprintf(b, 16, \"%02lld:%02lld\", h, mi);\n\
          \x20   return b;\n\
-         \x20 }\n\n"
+         \x20 }\n\n\
+         /* builtins de chaînes : char_at / str_slice / str_contains */\n\
+         static const char* char_at(const char* s, long long i) {\n\
+         \x20   long long n = (long long)strlen(s);\n\
+         \x20   if (i < 0 || i >= n) return \"\";\n\
+         \x20   char* b = (char*)malloc(2);\n\
+         \x20   if (!b) return \"\";\n\
+         \x20   b[0] = s[i]; b[1] = 0;\n\
+         \x20   return b;\n\
+         \x20 }\n\
+         static const char* str_slice(const char* s, long long a, long long b) {\n\
+         \x20   long long n = (long long)strlen(s);\n\
+         \x20   if (a < 0) a = 0;\n\
+         \x20   if (b > n) b = n;\n\
+         \x20   if (b <= a) return \"\";\n\
+         \x20   char* r = (char*)malloc((size_t)(b - a) + 1);\n\
+         \x20   if (!r) return \"\";\n\
+         \x20   memcpy(r, s + a, (size_t)(b - a)); r[b - a] = 0;\n\
+         \x20   return r;\n\
+         \x20 }\n\
+         static bool str_contains(const char* h, const char* n) { return strstr(h, n) != NULL; }\n\n"
             .to_string()
     }
 
@@ -730,7 +764,12 @@ impl Backend for CBackend {
         if let Some(var) = atom.strip_prefix('$') {
             return var.trim().to_string();
         }
-        atom.to_string()
+        match atom {
+            "inf" => "INFINITY".to_string(),
+            "-inf" => "(-INFINITY)".to_string(),
+            "NaN" => "NAN".to_string(),
+            _ => atom.to_string(),
+        }
     }
 
     fn is_str(&self, atom: &str, vars: &HashMap<String, String>) -> bool {
@@ -754,6 +793,10 @@ impl Backend for CBackend {
             }
             "pi" => Some("M_PI".to_string()),
             "format_hm" => Some(format!("format_hm({})", args.trim())),
+            "sqrt" | "asin" | "acos" => Some(format!("ml_dom({}({}), \"{}\")", name, args.trim(), name)),
+            "floor" | "ceil" | "round" => {
+                Some(format!("ml_to_i64({}({}), \"{}\")", name, args.trim(), name))
+            }
             _ => None,
         }
     }
@@ -980,20 +1023,43 @@ function ml_print(v) {
   ml_out(typeof v === "string" ? v : ml_g(v));
 }
 /* builtins mathématiques (le backend C s'appuie sur math.h) */
-var cos = Math.cos, sin = Math.sin, tan = Math.tan, acos = Math.acos, asin = Math.asin,
-    atan = Math.atan, atan2 = Math.atan2, sqrt = Math.sqrt, pow = Math.pow,
-    floor = Math.floor, ceil = Math.ceil, round = Math.round, abs = Math.abs,
-    exp = Math.exp, log = Math.log, log2 = Math.log2, log10 = Math.log10,
-    min = Math.min, max = Math.max;
+var cos = Math.cos, sin = Math.sin, tan = Math.tan, atan = Math.atan, atan2 = Math.atan2,
+    pow = Math.pow, abs = Math.abs, exp = Math.exp, log = Math.log, log2 = Math.log2,
+    log10 = Math.log10, min = Math.min, max = Math.max;
+/* NaN = erreur de domaine ; floor/ceil/round renvoient un i64 borné (comme l'interpréteur) */
+function ml_dom(v, fn) { if (v !== v) throw new Error("'" + fn + "' is undefined (domain error)"); return v; }
+function ml_to_i64(r, fn) {
+  if (!(r >= -9223372036854775808 && r < 9223372036854775808)) throw new Error("'" + fn + "' result does not fit in i64");
+  return r;
+}
+function sqrt(x) { return ml_dom(Math.sqrt(x), "sqrt"); }
+function asin(x) { return ml_dom(Math.asin(x), "asin"); }
+function acos(x) { return ml_dom(Math.acos(x), "acos"); }
+function floor(x) { return ml_to_i64(Math.floor(x), "floor"); }
+function ceil(x) { return ml_to_i64(Math.ceil(x), "ceil"); }
+/* arrondi « half away from zero » comme Rust/C, pas Math.round (half up) */
+function round(x) { return ml_to_i64(x < 0 ? -Math.round(-x) : Math.round(x), "round"); }
 function fmod(a, b) { return a % b; }
 function ml_concat(a, b) { return String(a) + String(b); }
 function format_hm(minutes) {
-  var m = Math.floor(minutes) % 1440;
+  var m = ml_to_i64(Math.floor(minutes), "format_hm") % 1440;
   if (m < 0) m += 1440;
   var h = Math.floor(m / 60), mi = m % 60;
   function p2(n) { return (n < 10 ? "0" : "") + n; }
   return p2(h) + ":" + p2(mi);
 }
+/* builtins de chaînes (char_at / str_slice / str_contains — comme l'interpréteur) */
+function char_at(s, i) {
+  s = String(s); i = Math.trunc(i);
+  if (i < 0 || i >= s.length) return "";
+  return s.charAt(i);
+}
+function str_slice(s, a, b) {
+  s = String(s); a = Math.max(0, Math.trunc(a)); b = Math.min(s.length, Math.trunc(b));
+  if (b < a) return "";
+  return s.substring(a, b);
+}
+function str_contains(h, n) { return String(h).indexOf(String(n)) >= 0; }
 "#;
 
 impl Backend for JsBackend {
@@ -1111,7 +1177,11 @@ impl Backend for JsBackend {
         if let Some(var) = atom.strip_prefix('$') {
             return var.trim().to_string();
         }
-        atom.to_string()
+        match atom {
+            "inf" => "Infinity".to_string(),
+            "-inf" => "(-Infinity)".to_string(),
+            _ => atom.to_string(),
+        }
     }
 
     fn is_str(&self, atom: &str, _vars: &HashMap<String, String>) -> bool {
@@ -1423,7 +1493,7 @@ fn infer_type(expr: &str, types: &HashMap<String, String>) -> String {
         };
     }
     for op in [
-        "LESS_EQUAL", "GREATER_EQUAL", "NOTEQUAL", "EQUAL", "LESS", "GREATER",
+        "LESSEQUAL", "GREATEREQUAL", "NOTEQUAL", "EQUAL", "LESS", "GREATER",
     ] {
         if let Some(i) = find_op(e, op) {
             let before = e[..i].chars().next_back().unwrap_or(' ');
@@ -1570,11 +1640,25 @@ impl<T: MLLen + ?Sized> MLLen for &T {
 fn ml_len_arg<T: MLLen + ?Sized>(x: &T) -> i64 {
     x.ml_len()
 }
-fn format_hm(minutes: f64) -> String {
-    let mut m = minutes.floor() as i64 % 1440;
-    if m < 0 {
-        m += 1440;
+fn char_at<S: AsRef<str>>(s: S, i: i64) -> String {
+    if i < 0 {
+        return String::new();
     }
+    s.as_ref().chars().nth(i as usize).map(|c| c.to_string()).unwrap_or_default()
+}
+fn str_slice<S: AsRef<str>>(s: S, a: i64, b: i64) -> String {
+    let a = a.max(0) as usize;
+    let b = b.max(0) as usize;
+    if b <= a {
+        return String::new();
+    }
+    s.as_ref().chars().skip(a).take(b - a).collect()
+}
+fn str_contains<H: AsRef<str>, N: AsRef<str>>(h: H, n: N) -> bool {
+    h.as_ref().contains(n.as_ref())
+}
+fn format_hm(minutes: f64) -> String {
+    let m = (ml_to_i64(minutes.floor(), "format_hm") as i64).rem_euclid(1440);
     format!("{:02}:{:02}", m / 60, m % 60)
 }
 // builtins mathématiques (le backend C s'appuie sur math.h, JS sur Math.*)
@@ -1587,11 +1671,25 @@ fn sin<T: Into<f64>>(x: T) -> f64 {
 fn tan<T: Into<f64>>(x: T) -> f64 {
     f64::tan(x.into())
 }
+fn ml_dom(v: f64, name: &str) -> f64 {
+    if v.is_nan() {
+        eprintln!("error: '{}' is undefined (domain error)", name);
+        std::process::exit(1);
+    }
+    v
+}
+fn ml_to_i64(r: f64, name: &str) -> f64 {
+    if !(r >= -9_223_372_036_854_775_808.0 && r < 9_223_372_036_854_775_808.0) {
+        eprintln!("error: '{}' result does not fit in i64", name);
+        std::process::exit(1);
+    }
+    r
+}
 fn acos<T: Into<f64>>(x: T) -> f64 {
-    f64::acos(x.into())
+    ml_dom(f64::acos(x.into()), "acos")
 }
 fn asin<T: Into<f64>>(x: T) -> f64 {
-    f64::asin(x.into())
+    ml_dom(f64::asin(x.into()), "asin")
 }
 fn atan<T: Into<f64>>(x: T) -> f64 {
     f64::atan(x.into())
@@ -1600,19 +1698,19 @@ fn atan2<T: Into<f64>, U: Into<f64>>(y: T, x: U) -> f64 {
     f64::atan2(y.into(), x.into())
 }
 fn sqrt<T: Into<f64>>(x: T) -> f64 {
-    f64::sqrt(x.into())
+    ml_dom(f64::sqrt(x.into()), "sqrt")
 }
 fn pow<T: Into<f64>, U: Into<f64>>(a: T, b: U) -> f64 {
     f64::powf(a.into(), b.into())
 }
 fn floor<T: Into<f64>>(x: T) -> f64 {
-    f64::floor(x.into())
+    ml_to_i64(f64::floor(x.into()), "floor")
 }
 fn ceil<T: Into<f64>>(x: T) -> f64 {
-    f64::ceil(x.into())
+    ml_to_i64(f64::ceil(x.into()), "ceil")
 }
 fn round<T: Into<f64>>(x: T) -> f64 {
-    f64::round(x.into())
+    ml_to_i64(f64::round(x.into()), "round")
 }
 fn abs<T: Into<f64>>(x: T) -> f64 {
     f64::abs(x.into())
@@ -1822,7 +1920,12 @@ fn max<T: Into<f64>, U: Into<f64>>(a: T, b: U) -> f64 {
         if let Some(var) = atom.strip_prefix('$') {
             return self.ident(var.trim());
         }
-        atom.to_string()
+        match atom {
+            "inf" => "f64::INFINITY".to_string(),
+            "-inf" => "f64::NEG_INFINITY".to_string(),
+            "NaN" => "f64::NAN".to_string(),
+            _ => atom.to_string(),
+        }
     }
 
     fn is_str(&self, atom: &str, vars: &HashMap<String, String>) -> bool {

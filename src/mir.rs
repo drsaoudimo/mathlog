@@ -1013,6 +1013,17 @@ impl<'a> MirBuilder<'a> {
                         });
                         (MirOperand::Temp(test), false)
                     }
+                    Pattern::Literal { value, .. } => {
+                        let test = self.fresh_temp(ValueType::Bool);
+                        self.emit(MirInstruction::Binary {
+                            result: test,
+                            op: MirBinaryOp::Equal,
+                            left: scrut_op.clone(),
+                            right: MirOperand::Constant(constant(value, &scrut_ty)?),
+                            ty: ValueType::Bool,
+                        });
+                        (MirOperand::Temp(test), false)
+                    }
                     Pattern::Binding { .. } | Pattern::Wildcard { .. } => {
                         (MirOperand::Constant(MirConstant::Bool(true)), true)
                     }
@@ -1048,7 +1059,7 @@ impl<'a> MirBuilder<'a> {
                             })
                             .collect()
                     }
-                    Pattern::Wildcard { .. } => Vec::new(),
+                    Pattern::Wildcard { .. } | Pattern::Literal { .. } => Vec::new(),
                 };
                 for (name, op, ty) in &binding_ops {
                     self.emit(MirInstruction::Let {
@@ -1465,7 +1476,7 @@ impl MirOperand {
                 MirConstant::I32(value) => value.to_string(),
                 MirConstant::I64(value) => value.to_string(),
                 MirConstant::U8(value) => value.to_string(),
-                MirConstant::F64(value) => value.to_string(),
+                MirConstant::F64(value) => render_f64(*value),
                 MirConstant::Bool(value) => value.to_string(),
                 MirConstant::String(value) => format!("{value:?}"),
             },
@@ -1473,6 +1484,27 @@ impl MirOperand {
             Self::Temp(id) => format!("%{id}"),
             Self::Nil => "nil".to_string(),
         }
+    }
+}
+
+/// Rend un flottant de façon à ce qu'il reste reconnaissable comme flottant
+/// après relecture du MIR texte : `7.0` (et non `7`), `1.0e20`, `inf`, `NaN`.
+/// Sans cela `7.0 / 2.0` devenait `7 DIVIDE 2`, soit une division entière
+/// dans le backend C.
+pub fn render_f64(value: f64) -> String {
+    if value.is_nan() {
+        return "NaN".to_string();
+    }
+    if value.is_infinite() {
+        return if value > 0.0 { "inf".to_string() } else { "-inf".to_string() };
+    }
+    let text = format!("{value:?}");
+    if text.contains('.') {
+        return text;
+    }
+    match text.find('e') {
+        Some(pos) => format!("{}.0{}", &text[..pos], &text[pos..]),
+        None => format!("{text}.0"),
     }
 }
 
