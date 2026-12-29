@@ -557,6 +557,32 @@ true
     }
 
     #[test]
+    fn backends_materialise_phi_after_operand_is_computed() {
+        // `a || b` lowers to a phi; the incoming value from the right-hand
+        // block must be copied *after* `c == "b"` is evaluated, not at the
+        // start of that block (which read an undefined / stale temp).
+        let source = "fn f(c: string) -> bool { return c == \"a\" || c == \"b\"; }\n\
+                      fn main() -> i32 { print(f(\"b\")); return 0; }";
+        let mir = mir_of_source(source).unwrap();
+        for code in [mir_backend::emit_js(&mir), mir_backend::emit_c(&mir), mir_backend::emit_rs(&mir)] {
+            let lines: Vec<&str> = code.lines().collect();
+            let (idx, line) = lines
+                .iter()
+                .enumerate()
+                .find(|(_, l)| l.contains("\"b\"") && l.contains("=="))
+                .unwrap_or_else(|| panic!("no comparison with \"b\" in:\n{code}"));
+            // name of the temp receiving the comparison
+            let lhs = line.split('=').next().unwrap();
+            let name = lhs.split_whitespace().last().unwrap().trim_end_matches(':');
+            let copy = format!("= {name};");
+            let before = lines[..idx].iter().any(|l| l.contains(&copy));
+            let after = lines[idx + 1..].iter().any(|l| l.contains(&copy));
+            assert!(!before, "phi copy of {name} emitted before it is computed:\n{code}");
+            assert!(after, "phi copy of {name} missing after its computation:\n{code}");
+        }
+    }
+
+    #[test]
     fn scicalc_lowers_to_mir_for_web_backend() {
         // the web page is produced by the JS backend from this MIR
         let source = std::fs::read_to_string("examples/scicalc.mlog").unwrap();

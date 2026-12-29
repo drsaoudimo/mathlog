@@ -1956,24 +1956,30 @@ pub fn emit(mir: &str, b: &dyn Backend) -> String {
         out.push_str(&b.fn_open(f, &f.body));
         for (bname, lines) in &blocks {
             out.push_str(&b.label(bname));
-            // phi : chaque prédécesseur affecte avant son saut
-            if let Some(items) = phi_map.get(bname) {
-                for (n, ty, v) in items {
-                    let e = translate_expr(v, &vars, b);
-                    if b.predeclares() || declared.contains(n) {
-                        out.push_str(&b.assign(ty, n, &e));
-                    } else {
-                        // le temp du phi n'a pas encore été déclaré (ex. `false`)
-                        out.push_str(&b.decl(ty, n, &e));
-                        declared.insert(n.clone());
-                        vars.insert(n.clone(), ty.clone());
-                    }
-                }
-            }
+            // phi : chaque prédécesseur affecte la valeur entrante juste avant
+            // son saut (jump/branch) — pas au début du bloc, sinon un temp
+            // calculé dans ce même bloc serait lu avant d'exister.
+            let mut phis_done = false;
             for line in lines {
                 let line = line.trim();
                 if line.is_empty() {
                     continue;
+                }
+                if !phis_done && (line.starts_with("jump ") || line.starts_with("branch ")) {
+                    phis_done = true;
+                    if let Some(items) = phi_map.get(bname) {
+                        for (n, ty, v) in items {
+                            let e = translate_expr(v, &vars, b);
+                            if b.predeclares() || declared.contains(n) {
+                                out.push_str(&b.assign(ty, n, &e));
+                            } else {
+                                // le temp du phi n'a pas encore été déclaré (ex. `false`)
+                                out.push_str(&b.decl(ty, n, &e));
+                                declared.insert(n.clone());
+                                vars.insert(n.clone(), ty.clone());
+                            }
+                        }
+                    }
                 }
                 if let Some(j) = line.strip_prefix("jump ") {
                     out.push_str(&b.jump(j.trim_end_matches(';').trim()));
