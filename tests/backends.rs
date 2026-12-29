@@ -553,3 +553,43 @@ fn mini_eval_and_parser_match_c_and_js() {
         }
     }
 }
+
+// Régression : cible GUI Linux/X11 — le binaire (mode ML_GUI_DUMP) doit
+// produire exactement la sortie de l'interpréteur.
+#[test]
+fn gui_x11_matches_interpreter() {
+    for name in ["hello", "factorial", "arrays", "for_loop", "first_app", "foreach", "capabilities", "adhan"] {
+        let path = format!("{}/{}.mlog", examples_dir(), name);
+        let src = std::fs::read_to_string(&path).expect("read example");
+        let expected = mathlog::run_source(&src)
+            .unwrap_or_else(|e| panic!("{name}: interpreter: {e}"))
+            .output;
+        let mir = mathlog::mir_of_source(&src).expect("MIR");
+        let gui = mathlog::mir_backend::build_and_run_gui(&mathlog::mir_backend::emit_c_gui(&mir))
+            .unwrap_or_else(|e| panic!("{name}: GUI backend: {e}"));
+        assert_eq!(expected, gui, "{name}: X11 GUI backend differs");
+    }
+}
+
+#[test]
+fn gui_generated_c_has_x11_hook_and_exit_hook() {
+    let mir = mathlog::mir_of_source("fn main() -> i32 { print(1 + 2); return 0; }").expect("MIR");
+    let c = mathlog::mir_backend::emit_c_gui(&mir);
+    assert!(c.contains("#include <X11/Xlib.h>"), "missing X11 include");
+    assert!(c.contains("atexit(ml_gui_show)"), "missing exit hook");
+    assert!(c.contains("#define printf ml_gui_printf"), "missing print redirection");
+    // le dump (sans fenêtre) doit afficher le résultat
+    let out = mathlog::mir_backend::build_and_run_gui(&c).expect("run gui");
+    assert_eq!(out, "3\n");
+}
+
+#[test]
+fn unknown_target_is_rejected() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_mlc"))
+        .args(["build", &format!("{}/hello.mlog", examples_dir()), "--target", "bogus"])
+        .output()
+        .expect("run mlc");
+    assert!(!out.status.success(), "unknown target must fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("unknown target"), "stderr: {stderr}");
+}

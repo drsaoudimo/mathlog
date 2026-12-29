@@ -3603,6 +3603,126 @@ pub fn emit_c_game(mir: &str) -> String {
     emit(mir, &CBackend::sdl())
 }
 
+/// MIR -> C + X11 (cible `gui` : application Linux de bureau).
+/// La sortie du programme est accumulée dans un tampon (printf/fputs redirigés)
+/// puis dessinée dans une fenêtre ; `ML_GUI_DUMP=1` affiche le texte sur stdout
+/// (mode test / parité, sans fenêtre).
+pub fn emit_c_gui(mir: &str) -> String {
+    const HOOK: &str = r#"
+/* --- Mathlog gui/x11 : sortie -> tampon, puis fenêtre --- */
+#include <X11/Xlib.h>
+#include <stdarg.h>
+
+static char ml_gui_buf[1 << 20];
+static size_t ml_gui_len;
+
+static void ml_gui_append(const char* s, size_t n) {
+    if (ml_gui_len + n > sizeof ml_gui_buf - 1) n = sizeof ml_gui_buf - 1 - ml_gui_len;
+    if (n > 0) { memcpy(ml_gui_buf + ml_gui_len, s, n); ml_gui_len += n; }
+    ml_gui_buf[ml_gui_len] = 0;
+}
+
+static void ml_gui_printf(const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    char tmp[1024];
+    int n = vsnprintf(tmp, sizeof tmp, fmt, ap);
+    va_end(ap);
+    if (n < 0) return;
+    size_t len = (size_t)n < sizeof tmp - 1 ? (size_t)n : sizeof tmp - 1;
+    ml_gui_append(tmp, len);
+}
+
+static void ml_gui_fputs(const char* s) { ml_gui_append(s, strlen(s)); }
+
+#define printf ml_gui_printf
+#define fputs(s, stream) ml_gui_fputs(s)
+
+static void ml_gui_show(void) {
+    if (getenv("ML_GUI_DUMP")) { fwrite(ml_gui_buf, 1, ml_gui_len, stdout); return; }
+    int lines = 1;
+    for (size_t i = 0; i < ml_gui_len; i++) if (ml_gui_buf[i] == '\n') lines++;
+    int h = 28 + lines * 20;
+    if (h > 900) h = 900;
+    Display* d = XOpenDisplay(NULL);
+    if (!d) { fprintf(stderr, "error: cannot open X display (DISPLAY set ?)\n"); exit(1); }
+    int s = DefaultScreen(d);
+    Window w = XCreateSimpleWindow(d, RootWindow(d, s), 60, 60, 760, h, 1, BlackPixel(d, s), WhitePixel(d, s));
+    XStoreName(d, w, "Mathlog app");
+    XSelectInput(d, w, ExposureMask | KeyPressMask | ButtonPressMask);
+    XMapWindow(d, w);
+    XFontStruct* font = XLoadQueryFont(d, "fixed");
+    if (!font) font = XLoadQueryFont(d, "6x13");
+    if (!font) { XCloseDisplay(d); return; }
+    GC gc = XCreateGC(d, w, 0, NULL);
+    for (;;) {
+        XEvent e;
+        XNextEvent(d, &e);
+        if (e.type == Expose) {
+            XClearWindow(d, w);
+            int y = 28;
+            const char* p = ml_gui_buf;
+            while (p && *p) {
+                const char* nl = strchr(p, '\n');
+                int len = nl ? (int)(nl - p) : (int)strlen(p);
+                XDrawString(d, w, gc, 14, y, p, len);
+                y += 20;
+                if (!nl) break;
+                p = nl + 1;
+            }
+            XFlush(d);
+        } else if (e.type == KeyPress || e.type == ClientMessage || e.type == ButtonPress) {
+            break;
+        }
+    }
+    XFreeGC(d, gc);
+    XCloseDisplay(d);
+}
+
+/* fenêtre affichée à la sortie du programme (aucune modification de main) */
+__attribute__((constructor)) static void ml_gui_register(void) { atexit(ml_gui_show); }
+"#;
+    let mut c = emit(mir, &CBackend::new());
+    let marker = "#include <math.h>\n";
+    let pos = c
+        .find(marker)
+        .or_else(|| c.find("#include <stdio.h>\n"))
+        .expect("includes C");
+    let end = pos + marker.len();
+    c.insert_str(end, HOOK);
+    c
+}
+
+/// Compile (gcc + X11) et exécute le binaire GUI ; avec ML_GUI_DUMP=1 il
+/// imprime la sortie du programme sur stdout (parité testée en CI).
+pub fn build_and_run_gui(c_source: &str) -> Result<String, String> {
+    let dir = std::env::temp_dir();
+    let tag = unique_tag();
+    let c_path = dir.join(format!("ml_gui_test_{tag}.c"));
+    let bin_path = dir.join(format!("ml_gui_test_{tag}"));
+    std::fs::write(&c_path, c_source).map_err(|e| e.to_string())?;
+    let status = std::process::Command::new("gcc")
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .arg("-lX11")
+        .arg("-lm")
+        .status()
+        .map_err(|e| format!("gcc failed: {e}"))?;
+    if !status.success() {
+        return Err("gcc compile failed (libX11-dev)".into());
+    }
+    let output = std::process::Command::new(&bin_path)
+        .env("ML_GUI_DUMP", "1")
+        .output()
+        .map_err(|e| e.to_string())?;
+    Ok(format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    ))
+}
+
 pub fn emit_js(mir: &str) -> String {
     let mut s = String::from("// Mathlog -> JavaScript (généré depuis le MIR)\n");
     s.push_str(&emit(mir, &JsBackend));

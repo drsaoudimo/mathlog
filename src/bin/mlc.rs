@@ -1,7 +1,7 @@
 use mathlog::mir_backend::{
     build_and_run_c, build_and_run_c_sdl, build_and_run_csharp, build_and_run_js,
-    android_project_files, build_and_run_rs, emit_c, emit_c_game, emit_csharp, emit_csharp_winforms,
-    emit_js, emit_kotlin, emit_rs, windows_csproj,
+    android_project_files, build_and_run_rs, emit_c, emit_c_game, emit_c_gui, emit_csharp,
+    emit_csharp_winforms, emit_js, emit_kotlin, emit_rs, windows_csproj,
 };
 use mathlog::{analyze_program, format_diagnostic, load_program, run_program};
 use std::env;
@@ -16,9 +16,9 @@ fn usage() {
          \x20 mlc check <file.mlog>              semantic/type check\n\
          \x20 mlc mir   <file.mlog>              print Mathlog IR\n\
          \x20 mlc run   <file.mlog>              execute with the bootstrap interpreter
-                  \x20 mlc run   <file.mlog> --target c|js|rust|wasm|web|csharp|game|windows|kotlin  compile and run
-                  \x20 mlc build <file.mlog> --target c|js|rust|wasm|web|csharp|game|windows|kotlin|android [-o dir] [--run]
-         \x20                                       emit artifacts (and run with --run)\n\
+                  \x20 mlc run   <file.mlog> --target c|js|rust|wasm|web|csharp|game|windows|kotlin|gui  compile and run
+                  \x20 mlc build <file.mlog> --target c|js|rust|wasm|web|csharp|game|windows|kotlin|android|gui [-o dir] [--run] [--wait]
+         \x20                                       emit artifacts (and run with --run; --wait: bloquer jusqu'à la fermeture de la fenêtre GUI)\n\
          \x20 mlc --help"
     );
 }
@@ -29,6 +29,63 @@ fn trim_ext(p: &str) -> String {
         .and_then(|s| s.to_str())
         .unwrap_or("app")
         .to_string()
+}
+
+/// Compile le C+X11 (fenêtre de bureau) et, si `--run`, l'exécute.
+fn build_gui(dir: &str, mir: &str, want_run: bool, wait: bool) -> ExitCode {
+    let c = emit_c_gui(mir);
+    fs::write(Path::new(dir).join("main.c"), &c).expect("write main.c");
+    let ok = Command::new("gcc")
+        .arg(Path::new(dir).join("main.c"))
+        .arg("-o")
+        .arg(Path::new(dir).join("app"))
+        .arg("-lX11")
+        .arg("-lm")
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !ok {
+        eprintln!("error: gcc compile failed (libX11-dev requis)");
+        return ExitCode::FAILURE;
+    }
+    if want_run {
+        let bin = Path::new(dir).join("app");
+        if wait {
+            match Command::new(&bin).output() {
+                Ok(output) => {
+                    print!(
+                        "{}{}",
+                        String::from_utf8_lossy(&output.stdout),
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                    return ExitCode::SUCCESS;
+                }
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        // par défaut : on lance la fenêtre et on rend la main (pas d'attente
+        // bloquante, même quand le shell est un TTY ou un cron)
+        match Command::new(&bin).spawn() {
+            Ok(child) => {
+                println!(
+                    "fenêtre X11 ouverte (PID {}) — --wait pour attendre la fermeture ; \
+                     ML_GUI_DUMP=1 {} pour la sortie texte",
+                    child.id(),
+                    bin.display()
+                );
+                return ExitCode::SUCCESS;
+            }
+            Err(error) => {
+                eprintln!("error: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    println!("écrit : {dir}/main.c et {dir}/app (fenêtre X11 ; ./app pour lancer)");
+    ExitCode::SUCCESS
 }
 
 fn run_js(mir: &str) -> Result<String, String> {
@@ -224,6 +281,7 @@ fn main() -> ExitCode {
     let mut target_set = false;
     let mut out: Option<String> = None;
     let mut want_run = false;
+    let mut wait = false;
     let mut path: Option<String> = None;
     let mut i = 1;
     while i < args.len() {
@@ -238,6 +296,7 @@ fn main() -> ExitCode {
                 out = args.get(i).cloned();
             }
             "--run" => want_run = true,
+            "--wait" => wait = true,
             other if other.starts_with('-') => {
                 eprintln!("error: unknown option '{other}'");
                 return ExitCode::FAILURE;
@@ -275,6 +334,14 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    const KNOWN_TARGETS: &[&str] = &[
+        "c", "js", "rust", "wasm", "web", "csharp", "game", "windows", "kotlin", "android", "gui",
+    ];
+    if target_set && (cmd == "build" || cmd == "run") && !KNOWN_TARGETS.contains(&target.as_str()) {
+        eprintln!("error: unknown target '{target}' (expected: c|js|rust|wasm|web|csharp|game|windows|kotlin|android|gui)");
+        return ExitCode::FAILURE;
+    }
 
     match cmd {
         "check" => {
@@ -385,6 +452,11 @@ fn main() -> ExitCode {
                         ExitCode::FAILURE
                     }
                 }
+            } else if target == "gui" {
+                let tmp = env::temp_dir().join(format!("mathlog-gui-run-{}", std::process::id()));
+                let _ = fs::remove_dir_all(&tmp);
+                fs::create_dir_all(&tmp).expect("create temp gui dir");
+                return build_gui(tmp.to_str().unwrap_or("mathlog-gui-run"), &mir, true, wait);
             } else {
                 match run_c(&mir) {
                     Ok(output) => {
@@ -429,6 +501,9 @@ fn main() -> ExitCode {
                 }
                 println!("écrit : {dir}/app.js et {dir}/index.html");
                 return ExitCode::SUCCESS;
+            }
+            if target == "gui" {
+                return build_gui(&dir, &mir, want_run, wait);
             }
             if target == "web" {
                 // application web autonome : un seul index.html avec le JS

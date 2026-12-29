@@ -109,6 +109,19 @@ cargo run --bin mlrepl
   يخرج بعد 120 إطاراً وطابع `frames: 120`، ويعمل مع `SDL_VIDEODRIVER=dummy`
   للاختبار بدون شاشة. الاختبار: `game_target_runs_sdl_headless`.
 
+- `gui` — تطبيق Linux de bureau حقيقي (C + X11، بلا أي تبعية إضافية غير
+  `libX11-dev`): يُبنى المنطق بـgcc وتُجمع مخرجات `print` في ذاكرة ثم تُرسم
+  في نافذة (نصوص متعددة الأسطر، إغلاق بالنقر/الزر/المفتاح). في non-TTY
+  (`--run` في CI/cron) تُفتح النافذة وتُرجع العملية فوراً؛ وفي TTY تُنتظر
+  حتى الإغلاق. ولاختبار المخرج دون نافذة: `ML_GUI_DUMP=1 ./app` (نفس مخرج
+  المفسّر). الاختبار: `gui_x11_matches_interpreter` (8/8 أمثلة) و
+  `gui_generated_c_has_x11_hook_and_exit_hook`.
+  ```
+  mlc build examples/hello.mlog --target gui -o build/gui
+  mlc build examples/adhan.mlog --target gui --run
+  ML_GUI_DUMP=1 build/gui/app
+  ```
+
 ## الدلالات الأولية
 
 - Literal العدد الصحيح غير المصرح بنوعه يكون `i32` عندما fits، وإلا `i64`.
