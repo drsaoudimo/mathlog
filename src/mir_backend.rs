@@ -1952,15 +1952,20 @@ pub fn emit(mir: &str, b: &dyn Backend) -> String {
                     let rest = rest.trim_end_matches(';').trim();
                     let (lhs, expr) = rest.split_once('=').unwrap_or((rest, "0"));
                     let lhs = lhs.trim();
-                    let (name, ty) = if let Some((n, t)) = lhs.split_once(':') {
-                        (
+                    let name_part = lhs.split_once(':').map(|(n, _)| n).unwrap_or(lhs);
+                    let raw = name_part.trim().trim_start_matches('$');
+                    let known = vars.get(raw).cloned();
+                    let (name, ty) = match lhs.split_once(':') {
+                        Some((n, t)) => (
                             n.trim().trim_start_matches('$').to_string(),
-                            t.trim().to_string(),
-                        )
-                    } else {
-                        let raw = lhs.trim_start_matches('$');
-                        let ty = vars.get(raw).cloned().unwrap_or_else(|| "i64".to_string());
-                        (raw.to_string(), ty)
+                            // la déclaration connue (vars) prime sur une éventuelle
+                            // annotation obsolète sur la ligne d'affectation
+                            known.unwrap_or_else(|| t.trim().to_string()),
+                        ),
+                        None => (
+                            raw.to_string(),
+                            known.unwrap_or_else(|| "i64".to_string()),
+                        ),
                     };
                     let e = translate_expr(expr.trim(), &vars, b);
                     out.push_str(&b.assign(&ty, &name, &e));

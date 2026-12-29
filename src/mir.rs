@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use crate::ast::{
     BinaryOp, Expr, Function, Literal, Pattern, Program, Stmt, UnaryOp,
 };
@@ -202,7 +204,7 @@ pub fn lower(program: &Program, types: &TypeInfo) -> Result<MirModule> {
 }
 
 fn lower_function(function: &Function, types: &TypeInfo) -> Result<MirFunction> {
-    let params = function
+    let params: Vec<MirParam> = function
         .params
         .iter()
         .map(|parameter| MirParam {
@@ -212,6 +214,7 @@ fn lower_function(function: &Function, types: &TypeInfo) -> Result<MirFunction> 
         .collect();
     let return_type = function.return_type.clone().map(ValueType::from);
     let mut builder = MirBuilder::new(&function.name, types, return_type);
+    builder.declared.extend(params.iter().map(|parameter| parameter.name.clone()));
     builder.lower_statements(&function.body)?;
     Ok(builder.finish(params))
 }
@@ -230,6 +233,10 @@ struct MirBuilder<'a> {
     current: usize,
     temp_types: Vec<ValueType>,
     loop_stack: Vec<LoopBlocks>,
+    /// Names already bound in this function. Re-declaration (`let` twice, or a
+    /// loop variable re-initialised) is lowered to an assignment, because the
+    /// MIR/backend IR has a flat function scope and C cannot redeclare a name.
+    declared: HashSet<String>,
 }
 
 impl<'a> MirBuilder<'a> {
@@ -246,8 +253,35 @@ impl<'a> MirBuilder<'a> {
             current: 0,
             temp_types: Vec::new(),
             loop_stack: Vec::new(),
-        }
-    }
+            			declared: HashSet::new(),
+            		}
+            	}
+
+            	/// Emit a local binding. If the name is already bound in this function the
+            	/// instruction becomes an assignment (flat MIR scope, as required by the
+            	/// C/JS/Rust backends).
+            	fn emit_local_let(
+            		&mut self,
+            		name: &str,
+            		ty: ValueType,
+            		mutable: bool,
+            		value: MirOperand,
+            	) {
+            		if self.declared.contains(name) {
+            			self.emit(MirInstruction::Assign {
+            				name: name.to_string(),
+            				value,
+            			});
+            		} else {
+            			self.declared.insert(name.to_string());
+            			self.emit(MirInstruction::Let {
+            				name: name.to_string(),
+            				ty,
+            				mutable,
+            				value,
+            			});
+            		}
+            	}
 
     fn finish(mut self, params: Vec<MirParam>) -> MirFunction {
         // Unreachable blocks are retained for inspection, but every block gets
@@ -292,12 +326,7 @@ impl<'a> MirBuilder<'a> {
                     None => value_type.clone(),
                 };
                 let value = self.convert(value, value_type, &target_type)?;
-                self.emit(MirInstruction::Let {
-                    name: name.clone(),
-                    ty: target_type,
-                    mutable: *mutable,
-                    value,
-                });
+                self.emit_local_let(name, target_type, *mutable, value);
                 Ok(())
             }
             Stmt::Expr(expression) => {
@@ -437,12 +466,7 @@ impl<'a> MirBuilder<'a> {
         body: &[Stmt],
     ) -> Result<()> {
         let (start_operand, _) = self.lower_expr(start)?;
-        self.emit(MirInstruction::Let {
-            name: var.to_string(),
-            ty: ValueType::I64,
-            mutable: true,
-            value: start_operand,
-        });
+        self.emit_local_let(var, ValueType::I64, true, start_operand);
 
         let condition_block = self.fresh_block();
         let body_block = self.fresh_block();
@@ -509,12 +533,7 @@ impl<'a> MirBuilder<'a> {
             ValueType::String => MirOperand::Constant(MirConstant::String(String::new())),
             _ => MirOperand::Nil,
         };
-        self.emit(MirInstruction::Let {
-            name: var.to_string(),
-            ty: elem_ty.clone(),
-            mutable: true,
-            value: default,
-        });
+        self.emit_local_let(var, elem_ty.clone(), false, default);
         let index_name = format!("__ml_idx_{}", self.blocks.len());
         self.emit(MirInstruction::Let {
             name: index_name.clone(),
