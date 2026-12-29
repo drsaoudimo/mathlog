@@ -2931,11 +2931,26 @@ fn unique_tag() -> String {
     format!("{}_{}", std::process::id(), n)
 }
 
+/// Supprime les fichiers temporaires d'un build même en cas d'erreur :
+/// les helpers écrivent dans le répertoire temporaire partagé, et sans
+/// nettoyage ils s'accumulent jusqu'à remplir le disque.
+struct TempFiles<'a>(&'a [std::path::PathBuf]);
+
+impl Drop for TempFiles<'_> {
+    fn drop(&mut self) {
+        for path in self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 pub fn build_and_run_rs(rs_source: &str) -> Result<String, String> {
     let dir = std::env::temp_dir();
     let tag = unique_tag();
     let rs_path = dir.join(format!("ml_native_test_{tag}.rs"));
     let bin_path = dir.join(format!("ml_native_test_bin_{tag}"));
+    let files = vec![rs_path.clone(), bin_path.clone()];
+    let _cleanup = TempFiles(&files);
     std::fs::write(&rs_path, rs_source).map_err(|e| e.to_string())?;
     let status = std::process::Command::new("rustc")
         .arg("-O")
@@ -3700,6 +3715,8 @@ pub fn build_and_run_gui(c_source: &str) -> Result<String, String> {
     let tag = unique_tag();
     let c_path = dir.join(format!("ml_gui_test_{tag}.c"));
     let bin_path = dir.join(format!("ml_gui_test_{tag}"));
+    let files = vec![c_path.clone(), bin_path.clone()];
+    let _cleanup = TempFiles(&files);
     std::fs::write(&c_path, c_source).map_err(|e| e.to_string())?;
     let status = std::process::Command::new("gcc")
         .arg(&c_path)
@@ -3742,6 +3759,8 @@ pub fn build_and_run_c(c_source: &str) -> Result<String, String> {
     let tag = unique_tag();
     let c_path = dir.join(format!("ml_native_test_{tag}.c"));
     let bin_path = dir.join(format!("ml_native_test_{tag}"));
+    let files = vec![c_path.clone(), bin_path.clone()];
+    let _cleanup = TempFiles(&files);
     std::fs::write(&c_path, c_source).map_err(|e| e.to_string())?;
     let status = std::process::Command::new("gcc")
         .arg(&c_path)
@@ -3809,6 +3828,8 @@ pub fn build_and_run_js(js_source: &str) -> Result<String, String> {
     let dir = std::env::temp_dir();
     let tag = unique_tag();
     let js_path = dir.join(format!("ml_native_test_{tag}.js"));
+    let files = vec![js_path.clone()];
+    let _cleanup = TempFiles(&files);
     std::fs::write(&js_path, js_source).map_err(|e| e.to_string())?;
     let out = std::process::Command::new("node")
         .arg(&js_path)

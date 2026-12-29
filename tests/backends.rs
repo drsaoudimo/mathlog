@@ -3,6 +3,7 @@
 //   - le backend C natif (gcc)
 //   - le backend JS (Node / navigateur)
 // Si un backend diverge, ce test échoue — c'est le garde-fou des cibles multiples.
+use std::fs;
 use std::path::Path;
 use std::process::Command;
 
@@ -726,4 +727,84 @@ fn unknown_target_is_rejected() {
     assert!(!out.status.success(), "unknown target must fail");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("unknown target"), "stderr: {stderr}");
+}
+
+#[test]
+fn android_project_is_complete_and_consistent() {
+    let mlc = env!("CARGO_BIN_EXE_mlc");
+    let example = format!("{}/examples/hello.mlog", env!("CARGO_MANIFEST_DIR"));
+    let dir = std::env::temp_dir().join(format!("ml_android_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+
+    let out = Command::new(mlc)
+        .arg("build")
+        .arg(&example)
+        .arg("--target")
+        .arg("android")
+        .arg("-o")
+        .arg(&dir)
+        .output()
+        .expect("run mlc");
+    assert!(
+        out.status.success(),
+        "génération android échouée : {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let read = |rel: &str| fs::read_to_string(dir.join(rel)).expect("read generated file");
+    let main_activity = read("app/src/main/java/com/mathlog/app/MainActivity.kt");
+    let program = read("app/src/main/java/com/mathlog/app/MathlogProgram.kt");
+    let manifest = read("app/src/main/AndroidManifest.xml");
+
+    // Le cœur Kotlin expose une fonction top-level runMathlog() (pas dans un
+    // objet) : MainActivity doit l'appeler telle quelle, sinon le build
+    // Gradle échoue en "unresolved reference".
+    assert!(program.contains("fun runMathlog()"), "MathlogProgram.kt: runMathlog manquant");
+    assert!(
+        main_activity.contains("runMathlog()"),
+        "MainActivity doit appeler runMathlog()"
+    );
+    assert!(
+        main_activity.contains("package com.mathlog.app"),
+        "package MainActivity incohérent"
+    );
+    assert!(
+        manifest.contains("android.intent.action.MAIN")
+            && manifest.contains(".MainActivity")
+            && manifest.contains("LAUNCHER"),
+        "AndroidManifest.xml: activité launcher manquante"
+    );
+    assert!(
+        read("app/build.gradle.kts").contains("namespace = \"com.mathlog.app\""),
+        "namespace Gradle incohérent avec le package Kotlin"
+    );
+    assert!(
+        read("settings.gradle.kts").contains("include(\":app\")"),
+        "settings.gradle.kts: module :app manquant"
+    );
+    assert!(
+        read("gradle.properties").contains("org.gradle.jvmargs"),
+        "gradle.properties manquant"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn kotlin_parity_runs_when_toolchain_present() {
+    // La parité Kotlin/JVM exige kotlinc : sans outil, le test est ignoré
+    // (le backend génère quand même le projet Gradle).
+    if Command::new("kotlinc").arg("--version").output().is_err() {
+        eprintln!("kotlinc absent : parité Kotlin ignorée");
+        return;
+    }
+    let out = Command::new("bash")
+        .arg(format!("{}/tests/kotlin_parity.sh", env!("CARGO_MANIFEST_DIR")))
+        .output()
+        .expect("run kotlin_parity.sh");
+    assert!(
+        out.status.success(),
+        "parité Kotlin échouée :\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
