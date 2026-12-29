@@ -69,7 +69,10 @@ var PROBES = [
 
 function loadApp() {
   var src = fs.readFileSync(appPath, "utf8");
-  // app.js calls main() at load time; silence its demo output
+  // app.js calls main() at load time (`ml_main();` trailer): drop that call so
+  // a hang inside main() is attributed to the `main` probe, not to every probe
+  src = src.replace(/^ml_main\(\);\s*$/m, "");
+  // silence any remaining output
   var origWrite = process.stdout.write.bind(process.stdout);
   var captured = [];
   process.stdout.write = function (s) { captured.push(s); return true; };
@@ -86,7 +89,10 @@ if (mode === "--probe") {
   loadApp();
   var fn = global[p[0]];
   if (typeof fn !== "function") { console.log("MISSING"); process.exit(3); }
+  var origWrite = process.stdout.write.bind(process.stdout);
+  process.stdout.write = function () { return true; }; // e.g. main() prints
   var got = fn.apply(null, p[1]);
+  process.stdout.write = origWrite;
   console.log(JSON.stringify(got === undefined ? null : got));
   process.exit(0);
 }
