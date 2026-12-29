@@ -5,6 +5,7 @@
 // uniquement la syntaxe : types, déclarations, expressions, print, tableaux.
 // Ajouter une cible (wasm / Java / C#) = implémenter le trait `Backend`.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::process::Command;
 
@@ -4536,6 +4537,835 @@ pub fn build_and_run_csharp(source: &str) -> Result<String, String> {
 /// Compile+exécute une source Mathlog via la cible C# (.NET).
 pub fn run_csharp_mir(mir: &str) -> Result<String, String> {
     build_and_run_csharp(&emit_csharp(mir))
+}
+
+// ---------------------------------------------------------------------------
+// Cible Kotlin (Android / JVM). Le MIR est émis en Kotlin ; comme Kotlin n'a
+// pas de `goto`, les blocs de base sont compilés en machine à états :
+//   var __state = 0L
+//   loop@ while (true) { when (__state) { 0 -> { ... 1 -> { ... } } }
+// chaque saut devient `__state = N; continue@loop`. Les types MIR sont
+// normalisés (tout entier -> Long, flottant -> Double) pour éviter les
+// promotions implicites, et les builtins sont surchargés (Long/Double) que le
+// compilateur Kotlin choisisse seul.
+// ---------------------------------------------------------------------------
+
+fn kt_is_keyword(n: &str) -> bool {
+    matches!(
+        n,
+        "as" | "break" | "class" | "continue" | "do" | "else" | "false" | "for" | "fun"
+            | "if" | "in" | "interface" | "is" | "null" | "object" | "package" | "return"
+            | "super" | "this" | "throw" | "true" | "try" | "typealias" | "typeof" | "val"
+            | "var" | "when" | "while" | "by" | "catch" | "constructor" | "delegate"
+            | "dynamic" | "field" | "file" | "finally" | "get" | "import" | "init" | "param"
+            | "property" | "receiver" | "set" | "typeparam" | "where" | "actual" | "abstract"
+            | "annotation" | "companion" | "const" | "crossinline" | "data" | "enum" | "expect"
+            | "external" | "final" | "infix" | "inline" | "inner" | "lateinit" | "noinline"
+            | "open" | "operator" | "out" | "override" | "private" | "protected" | "public"
+            | "reified" | "sealed" | "suspend" | "tailrec" | "vararg"
+    )
+}
+
+/// Nom d'identifiant Kotlin : temporaries numériques préfixées, mots-clés
+/// entre backticks (le nom reste reconnaissable et les champs utilisent le même).
+fn kt_ident(name: &str) -> String {
+    let n = name.trim().trim_start_matches('%').trim_start_matches('$');
+    if n.chars().all(|c| c.is_ascii_digit()) {
+        return format!("t{n}");
+    }
+    if kt_is_keyword(n) {
+        return format!("`{n}`");
+    }
+    n.to_string()
+}
+
+/// Type d'élément d'un tableau MIR ("array<i64>", "i64[]", "string", ...).
+fn kt_elem(t: &str) -> String {
+    let t = t.trim();
+    if let Some(inner) = t.strip_prefix("array<") {
+        let close = inner.find('>').unwrap_or(inner.len());
+        return inner[..close].trim().to_string();
+    }
+    if let Some(inner) = t.strip_suffix("[]") {
+        return inner.trim().to_string();
+    }
+    t.to_string()
+}
+
+fn kt_array_type(t: &str) -> String {
+    let bare = kt_elem(t);
+    let bare = bare.trim();
+    let primitive: Option<&'static str> = match bare {
+        "string" | "&string" => Some("Array<String>"),
+        "bool" => Some("BooleanArray"),
+        "f32" | "f64" | "float" | "double" | "f" => Some("DoubleArray"),
+        "" | "unknown" | "nil" => Some("LongArray"),
+        "i8" | "i16" | "i32" | "i64" | "usize" | "isize" | "u8" | "u16" | "u32" | "u64" | "i"
+        | "u" => Some("LongArray"),
+        _ => None,
+    };
+    if let Some(s) = primitive {
+        return s.to_string();
+    }
+    if let Some(inner) = bare.strip_prefix("array<") {
+        let close = inner.find('>').unwrap_or(inner.len());
+        return format!("Array<{}>", kt_type(&inner[..close]));
+    }
+    bare.to_string()
+}
+
+fn kt_type(t: &str) -> String {
+    let t = t.trim();
+    if t.starts_with("array<") || t.ends_with("[]") {
+        return kt_array_type(t);
+    }
+    let bare = kt_elem(t);
+    let primitive: Option<&'static str> = match bare.trim() {
+        "string" | "&string" => Some("String"),
+        "bool" => Some("Boolean"),
+        "void" => Some("Unit"),
+        "" | "unknown" | "nil" => Some("Long"),
+        "f32" | "f64" | "float" | "double" | "f" => Some("Double"),
+        "i8" | "i16" | "i32" | "i64" | "usize" | "isize" | "u8" | "u16" | "u32" | "u64" | "i"
+        | "u" => Some("Long"),
+        _ => None,
+    };
+    match primitive {
+        Some(s) => s.to_string(),
+        None => bare.to_string(),
+    }
+}
+
+/// Valeur par défaut d'un type (parius / variables non initialisées).
+fn kt_default(ty: &str) -> String {
+    match kt_type(ty).as_str() {
+        "String" => "\"\"".to_string(),
+        "Boolean" => "false".to_string(),
+        "Double" => "0.0".to_string(),
+        "Long" => "0L".to_string(),
+        "LongArray" | "DoubleArray" | "BooleanArray" => {
+            format!("{}(0)", kt_type(ty))
+        }
+        other if other.starts_with("Array<") => format!(
+            "emptyArray<{}>()",
+            other.trim_start_matches("Array<").trim_end_matches('>')
+        ),
+        _ => "0L".to_string(),
+    }
+}
+
+/// Litérateur de chaîne MIR (style C) -> littéral Kotlin, en reconstruisant le
+/// contenu (Kotlin n'a pas \xHH ni \UXXXXXXXX, ni \0).
+fn kt_string_literal(raw: &str) -> String {
+    let inner = &raw[1..raw.len().saturating_sub(1)];
+    let mut chars = inner.chars();
+    let mut out = String::from("\"");
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some('n') => out.push_str("\\n"),
+                Some('t') => out.push_str("\\t"),
+                Some('r') => out.push_str("\\r"),
+                Some('0') => out.push_str("\\u0000"),
+                Some('"') => out.push_str("\\\""),
+                Some('\\') => out.push_str("\\\\"),
+                Some('x') => {
+                    let h: String = (0..2).filter_map(|_| chars.next()).collect();
+                    let v = u8::from_str_radix(&h, 16).unwrap_or(0);
+                    out.push_str(&format!("\\u{v:04x}"));
+                }
+                Some('u') => {
+                    let h: String = (0..4).filter_map(|_| chars.next()).collect();
+                    out.push_str(&format!("\\u{h}"));
+                }
+                Some('U') => {
+                    let h: String = (0..8).filter_map(|_| chars.next()).collect();
+                    if let Ok(cp) = u32::from_str_radix(&h, 16) {
+                        if let Some(ch) = char::from_u32(cp) {
+                            out.push(ch);
+                        }
+                    }
+                }
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            },
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Atome -> expression Kotlin (littéraux entiers en Long, chaînes re-échappées).
+fn kt_atom(atom: &str, _vars: &HashMap<String, String>) -> String {
+    let a = atom.trim();
+    if let Some(num) = a.strip_prefix('%') {
+        return kt_ident(num.trim());
+    }
+    if let Some(var) = a.strip_prefix('$') {
+        return kt_ident(var.trim());
+    }
+    if a.len() >= 2 && a.starts_with('"') && a.ends_with('"') {
+        return kt_string_literal(a);
+    }
+    match a {
+        "inf" => "Double.PositiveInfinity".to_string(),
+        "-inf" => "Double.NegativeInfinity".to_string(),
+        "NaN" => "Double.NaN".to_string(),
+        "true" | "false" => a.to_string(),
+        _ => {
+            if a.contains('.') || a.contains('e') || a.contains('E') {
+                a.to_string()
+            } else if a.parse::<i64>().is_ok() {
+                format!("{a}L")
+            } else {
+                a.to_string()
+            }
+        }
+    }
+}
+
+fn kt_prelude() -> String {
+    r#"
+// --- Runtime Mathlog / Kotlin ------------------------------------------------
+// La sortie de `print` est accumulée dans __out ; `runMathlog()` la renvoie en
+// chaîne (l'activité Android l'affiche, un test JVM peut l'égaler à l'interpreteur).
+var __out = StringBuilder()
+
+private fun __fmt(v: Double): String {
+    if (v.isNaN()) return "NaN"
+    if (v.isInfinite()) return if (v > 0.0) "inf" else "-inf"
+    if (v == Math.floor(v) && Math.abs(v) < 1.0e15) return (v.toLong()).toString()
+    return v.toString()
+}
+
+fun print(v: String) { __out.append(v); __out.append('\n') }
+fun print(v: Boolean) { __out.append(if (v) "true" else "false"); __out.append('\n') }
+fun print(v: Long) { __out.append(v); __out.append('\n') }
+fun print(v: Double) { __out.append(__fmt(v)); __out.append('\n') }
+
+fun print_raw(v: String) { __out.append(v) }
+fun print_raw(v: Boolean) { __out.append(if (v) "true" else "false") }
+fun print_raw(v: Long) { __out.append(v) }
+fun print_raw(v: Double) { __out.append(__fmt(v)) }
+
+// --- chaînes -----------------------------------------------------------------
+fun kt_len(s: String): Long = s.length.toLong()
+fun kt_len(a: LongArray): Long = a.size.toLong()
+fun kt_len(a: DoubleArray): Long = a.size.toLong()
+fun kt_len(a: BooleanArray): Long = a.size.toLong()
+fun kt_len(a: Array<*>): Long = a.size.toLong()
+
+fun kt_char_at(s: String, i: Long): String =
+    if (i < 0L || i >= s.length) "" else s.substring(i.toInt(), i.toInt() + 1)
+
+fun kt_str_slice(s: String, a: Long, b: Long): String {
+    val n = s.length.toLong()
+    val x = if (a < 0L) 0L else a
+    val y = if (b > n) n else b
+    if (y <= x) return ""
+    return s.substring(x.toInt(), y.toInt())
+}
+
+fun kt_str_contains(h: String, n: String): Boolean = h.contains(n)
+
+fun kt_format_hm(minutes: Double): String {
+    var m = Math.floor(minutes).toLong() % 1440L
+    if (m < 0L) m += 1440L
+    return String.format("%02d:%02d", m / 60, m % 60)
+}
+
+// --- maths (surchargees Long/Double : le compilateur choisit la bonne forme) --
+fun kt_abs(v: Long): Long = kotlin.math.abs(v)
+fun kt_abs(v: Double): Double = Math.abs(v)
+fun kt_sqrt(v: Long): Double = Math.sqrt(v.toDouble())
+fun kt_sqrt(v: Double): Double = Math.sqrt(v)
+fun kt_sin(v: Long): Double = Math.sin(v.toDouble())
+fun kt_sin(v: Double): Double = Math.sin(v)
+fun kt_cos(v: Long): Double = Math.cos(v.toDouble())
+fun kt_cos(v: Double): Double = Math.cos(v)
+fun kt_tan(v: Long): Double = Math.tan(v.toDouble())
+fun kt_tan(v: Double): Double = Math.tan(v)
+fun kt_atan(v: Long): Double = Math.atan(v.toDouble())
+fun kt_atan(v: Double): Double = Math.atan(v)
+fun kt_asin(v: Long): Double = Math.asin(v.toDouble())
+fun kt_asin(v: Double): Double = Math.asin(v)
+fun kt_acos(v: Long): Double = Math.acos(v.toDouble())
+fun kt_acos(v: Double): Double = Math.acos(v)
+fun kt_atan2(y: Long, x: Long): Double = Math.atan2(y.toDouble(), x.toDouble())
+fun kt_atan2(y: Double, x: Double): Double = Math.atan2(y, x)
+fun kt_atan2(y: Long, x: Double): Double = Math.atan2(y.toDouble(), x)
+fun kt_atan2(y: Double, x: Long): Double = Math.atan2(y, x.toDouble())
+fun kt_pow(a: Long, b: Long): Long = Math.pow(a.toDouble(), b.toDouble()).toLong()
+fun kt_pow(a: Double, b: Double): Double = Math.pow(a, b)
+fun kt_pow(a: Long, b: Double): Double = Math.pow(a.toDouble(), b)
+fun kt_pow(a: Double, b: Long): Double = Math.pow(a, b.toDouble())
+fun kt_exp(v: Long): Double = Math.exp(v.toDouble())
+fun kt_exp(v: Double): Double = Math.exp(v)
+fun kt_log(v: Long): Double = Math.log(v.toDouble())
+fun kt_log(v: Double): Double = Math.log(v)
+fun kt_log2(v: Long): Double = Math.log(v.toDouble()) / Math.log(2.0)
+fun kt_log2(v: Double): Double = Math.log(v) / Math.log(2.0)
+fun kt_log10(v: Long): Double = Math.log10(v.toDouble())
+fun kt_log10(v: Double): Double = Math.log10(v)
+fun kt_fmod(a: Long, b: Long): Long = a % b
+fun kt_fmod(a: Double, b: Double): Double = a - b * (if (a / b >= 0) Math.floor(a / b) else Math.ceil(a / b))
+fun kt_fmod(a: Long, b: Double): Double = a.toDouble() - b * (if (a.toDouble() / b >= 0) Math.floor(a.toDouble() / b) else Math.ceil(a.toDouble() / b))
+fun kt_fmod(a: Double, b: Long): Double = a - b.toDouble() * (if (a / b.toDouble() >= 0) Math.floor(a / b.toDouble()) else Math.ceil(a / b.toDouble()))
+fun kt_min(a: Long, b: Long): Long = if (a < b) a else b
+fun kt_min(a: Double, b: Double): Double = if (a < b) a else b
+fun kt_min(a: Long, b: Double): Double = if (a.toDouble() < b) a.toDouble() else b
+fun kt_min(a: Double, b: Long): Double = if (a < b.toDouble()) a else b.toDouble()
+fun kt_max(a: Long, b: Long): Long = if (a > b) a else b
+fun kt_max(a: Double, b: Double): Double = if (a > b) a else b
+fun kt_max(a: Long, b: Double): Double = if (a.toDouble() > b) a.toDouble() else b
+fun kt_max(a: Double, b: Long): Double = if (a > b.toDouble()) a else b.toDouble()
+fun kt_floor(v: Long): Long = Math.floor(v.toDouble()).toLong()
+fun kt_floor(v: Double): Double = Math.floor(v)
+fun kt_ceil(v: Long): Long = Math.ceil(v.toDouble()).toLong()
+fun kt_ceil(v: Double): Double = Math.ceil(v)
+fun kt_round(v: Long): Long = if (v >= 0L) Math.floor(v.toDouble() + 0.5).toLong() else Math.ceil(v.toDouble() - 0.5).toLong()
+fun kt_round(v: Double): Double = kotlin.math.round(v)
+
+// --- copies de tableaux (sémantique valeur, comme le C) -------------------------
+fun kt_copy(a: LongArray): LongArray = a.copyOf()
+fun kt_copy(a: DoubleArray): DoubleArray = a.copyOf()
+fun kt_copy(a: BooleanArray): BooleanArray = a.copyOf()
+fun <T> kt_copy(a: Array<T>): Array<T> = a.copyOf()
+"#.to_string()
+}
+
+pub struct KotlinBackend {
+    ids: RefCell<HashMap<String, usize>>,
+    next: RefCell<usize>,
+    started: RefCell<bool>,
+    /// Variables déclarées (pré-déclarées en tête de fonction : le `when`
+    /// par bloc les rendrait locales à un bloc et invisibles ailleurs).
+    declared: RefCell<HashSet<String>>,
+}
+
+impl KotlinBackend {
+    pub fn new() -> Self {
+        Self {
+            ids: RefCell::new(HashMap::new()),
+            next: RefCell::new(0),
+            started: RefCell::new(false),
+            declared: RefCell::new(HashSet::new()),
+        }
+    }
+
+    /// Id d'un bloc, créé à la première apparition.
+    fn block_id(&self, block: &str) -> usize {
+        let mut ids = self.ids.borrow_mut();
+        let mut next = self.next.borrow_mut();
+        if let Some(&id) = ids.get(block) {
+            return id;
+        }
+        let id = *next;
+        *next += 1;
+        ids.insert(block.to_string(), id);
+        id
+    }
+}
+
+impl Backend for KotlinBackend {
+    fn name(&self) -> &'static str {
+        "kotlin"
+    }
+
+    fn prelude(&self) -> String {
+        kt_prelude()
+    }
+
+    fn fn_head(&self, f: &Func) -> String {
+        // chaque fonction repart d'un état ; `main` devient mathlogMain
+        // (le point d'entrée Kotlin est réservé, l'appel est renommé dans call_user)
+        *self.next.borrow_mut() = 0;
+        self.ids.borrow_mut().clear();
+        *self.started.borrow_mut() = false;
+        self.declared.borrow_mut().clear();
+        let name: String = if f.name == "main" {
+            "mathlogMain".to_string()
+        } else {
+            kt_ident(&f.name)
+        };
+        let ret: String = if f.void { "Unit".to_string() } else { kt_type(&f.ret) };
+        let params: Vec<String> = f
+            .params
+            .iter()
+            .map(|(n, t)| format!("{} : {}", kt_ident(n), kt_type(t)))
+            .collect();
+        let mut head = format!("fun {name}({}) : {ret} {{\n", params.join(", "));
+        // Pré-déclaration de TOUTES les variables et temporaries MIR en tête
+        // de fonction : la machine à états met chaque bloc dans un `{ }`
+        // Kotlin, et une variable locale à un bloc ne serait pas visible
+        // dans les autres (ni les temps définis dans un bloc et lus ailleurs).
+        {
+            let mut declared = self.declared.borrow_mut();
+            for (n, _) in &f.params {
+                declared.insert(kt_ident(n));
+            }
+            let (list, _) = rs_collect(f);
+            for (n, t) in &list {
+                let ident = kt_ident(n);
+                if ident.is_empty() || ident.contains(' ') || declared.contains(&ident) {
+                    continue;
+                }
+                declared.insert(ident.clone());
+                head.push_str(&format!(
+                    "    var {} : {} = {};\n",
+                    ident,
+                    kt_type(t),
+                    kt_default(t)
+                ));
+            }
+        }
+        head
+    }
+
+    fn fn_open(&self, _f: &Func, _body: &str) -> String {
+        // La machine à états (var __state / while / when) est ouverte par le
+        // premier label, AVANT les déclarations de phi : sinon celles-ci
+        // tomberaient à l'intérieur du `when` et seraient une syntax error.
+        String::new()
+    }
+
+    fn fn_close(&self) -> String {
+        String::new()
+    }
+
+    fn fn_close_typed(&self, _ret: &str, void: bool) -> String {
+        // fermeture : bloc du when -> when -> while -> fonction
+        if void {
+            "        }\n    }\n    }\n}\n\n".to_string()
+        } else {
+            // retour de secours (le corps peut déjà avoir renvoyé : ligne inatteignable)
+            let default = kt_default(_ret);
+            format!("        }}\n    }}\n    }}\n    return {default}\n}}\n\n")
+        }
+    }
+
+    fn label(&self, block: &str) -> String {
+        let first = !*self.started.borrow_mut();
+        if first {
+            *self.started.borrow_mut() = true;
+        }
+        let mut s = String::new();
+        if first {
+            s.push_str("    var __state = 0\n    loop@ while (true) {\n        when (__state) {\n");
+        } else {
+            // ferme le bloc précédent avant d'ouvrir le suivant
+            s.push_str("        }\n");
+        }
+        s.push_str(&format!("        {} -> {{\n", self.block_id(block)));
+        s
+    }
+
+    fn jump(&self, block: &str) -> String {
+        format!("        __state = {}; continue@loop\n", self.block_id(block))
+    }
+
+    fn branch(&self, cond: &str, a: &str, b: &str) -> String {
+        format!(
+            "        if ({cond}) {{ __state = {}; continue@loop }} else {{ __state = {}; continue@loop }}\n",
+            self.block_id(a),
+            self.block_id(b)
+        )
+    }
+
+    fn return_stmt(&self, expr: &str) -> String {
+        format!("        return {expr};\n")
+    }
+
+    fn return_in(&self, ty: &str, void: bool, expr: &str) -> String {
+        if void || ty.trim() == "void" {
+            "        return;\n".to_string()
+        } else {
+            // Kotlin est strict sur le type : un `return 0/1` MIR pour un
+            // `bool` doit devenir false/true (le C accepte 0/1, Kotlin non).
+            let e = if kt_type(ty) == "Boolean" {
+                match expr.trim() {
+                    "0" | "0L" => "false".to_string(),
+                    "1" | "1L" => "true".to_string(),
+                    other => other.to_string(),
+                }
+            } else {
+                expr.to_string()
+            };
+            format!("        return {e};\n")
+        }
+    }
+
+    fn return_void(&self, ret: &str, void: bool) -> String {
+        if void {
+            "        return;\n".to_string()
+        } else {
+            format!("        return {}\n", kt_default(ret))
+        }
+    }
+
+    fn decl(&self, _ty: &str, name: &str, init: &str) -> String {
+        // Tout est prédéclaré en tête de fonction (rs_collect) : `decl` est
+        // toujours une affectation. Déclarer ici rendrait la variable locale
+        // au bloc Kotlin courant, invisible dans les autres blocs.
+        let ident = kt_ident(name);
+        let _ = _ty;
+        format!("        {ident} = {init};\n")
+    }
+
+    fn assign(&self, _ty: &str, name: &str, expr: &str) -> String {
+        format!("        {} = {};\n", kt_ident(name), expr)
+    }
+
+    fn ident(&self, name: &str) -> String {
+        kt_ident(name)
+    }
+
+    fn atom(&self, atom: &str, _vars: &HashMap<String, String>) -> String {
+        kt_atom(atom, _vars)
+    }
+
+    fn is_str(&self, atom: &str, vars: &HashMap<String, String>) -> bool {
+        let a = atom.trim();
+        if a.len() >= 2 && a.starts_with('"') && a.ends_with('"') {
+            return true;
+        }
+        let key = a.trim_start_matches('%').trim_start_matches('$').trim();
+        vars.get(key).map(|t| is_string_type(t)).unwrap_or(false)
+    }
+
+    fn concat(&self, l: &str, r: &str) -> String {
+        // Les opérandes sont déjà des expressions Kotlin (littéraux
+        // quotés ou identifiants) : la concaténation est un `+` Kotlin,
+        // pas une nouvelle mise entre guillemets.
+        format!("({l} + {r})")
+    }
+
+    fn call(&self, name: &str, args: &str, _vars: &HashMap<String, String>) -> Option<String> {
+        let a = args.trim();
+        match name {
+            "pi" => Some("Math.PI".to_string()),
+            "len" => Some(format!("kt_len({a})")),
+            "format_hm" => Some(format!("kt_format_hm({a})")),
+            "char_at" => Some(format!("kt_char_at({a})")),
+            "str_slice" => Some(format!("kt_str_slice({a})")),
+            "str_contains" => Some(format!("kt_str_contains({a})")),
+            "abs" | "sqrt" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "exp"
+            | "log" | "log2" | "log10" | "floor" | "ceil" | "round" | "min" | "max"
+            | "fmod" | "pow" | "atan2" => Some(format!("kt_{name}({a})")),
+            _ => None,
+        }
+    }
+
+    fn call_user(&self, name: &str, args: &str, _vars: &HashMap<String, String>) -> Option<String> {
+        if name == "main" {
+            Some(format!("mathlogMain({args})"))
+        } else {
+            None
+        }
+    }
+
+    fn index(&self, arr: &str, idx: &str, ty: &str) -> String {
+        // Une chaîne se lit caractère par caractère ; un tableau (y compris
+        // array<string>) se lit par index. Ne pas utiliser kt_elem(ty) ici :
+        // pour array<string> l'élément est une chaîne, pas le conteneur.
+        if ty.trim() == "string" {
+            return format!("kt_char_at({arr}, {idx})");
+        }
+        format!("{arr}[{idx}.toInt()]")
+    }
+
+    fn index_assign_stmt(&self, arr: &str, idx: &str, val: &str) -> Option<String> {
+        Some(format!("        {arr}[{idx}.toInt()] = {val};\n"))
+    }
+
+    fn convert(&self, expr: &str, to: &str, _vars: &HashMap<String, String>) -> String {
+        match kt_type(to).as_str() {
+            "Double" => format!("({expr}).toDouble()"),
+            "Long" => format!("({expr}).toLong()"),
+            "Boolean" => format!("({expr}) != 0L"),
+            "String" => format!("({expr}).toString()"),
+            other => format!("({other})({expr})"),
+        }
+    }
+
+    fn negate(&self, x: &str) -> String {
+        format!("-({x})")
+    }
+
+    fn array_literal(&self, ty: &str, name: &str, elems: &[String]) -> Option<String> {
+        let arr = kt_array_type(ty);
+        let vals = elems.join(", ");
+        let init = if arr.starts_with("Array<") {
+            format!("arrayOf({vals})")
+        } else {
+            let ctor = match arr.as_str() {
+                "LongArray" => "longArrayOf",
+                "DoubleArray" => "doubleArrayOf",
+                "BooleanArray" => "booleanArrayOf",
+                _ => return None,
+            };
+            format!("{ctor}({vals})")
+        };
+        let vn = kt_ident(name);
+        // Affectation : la variable est prédéclarée en tête de fonction
+        // (rs_collect), sinon elle serait locale au bloc Kotlin courant.
+        Some(format!("        {vn} = {init};\n"))
+    }
+
+    fn copy_array(&self, _ty: &str, name: &str, src: &str) -> Option<String> {
+        Some(format!("        {name} = kt_copy({src});\n"))
+    }
+
+    fn print_stmt(&self, arg: &str, vars: &HashMap<String, String>) -> String {
+        let a = translate_expr(arg, vars, self);
+        format!("        print({a});\n")
+    }
+
+    fn print_raw_stmt(&self, arg: &str, vars: &HashMap<String, String>) -> Option<String> {
+        let a = translate_expr(arg, vars, self);
+        Some(format!("        print_raw({a});\n"))
+    }
+
+    fn type_decls(&self, defs: &[TypeDef]) -> String {
+        let mut out = String::new();
+        for def in defs {
+            if !def.is_enum {
+                let fields: Vec<String> = def
+                    .fields
+                    .iter()
+                    .map(|(n, t)| format!("    var {} : {} = {};\n", kt_ident(n), kt_type(t), kt_default(t)))
+                    .collect();
+                out.push_str(&format!("class {} {{\n{}{}}}\n\n", def.name, fields.concat(), if fields.is_empty() { "    }".to_string() } else { String::new() }));
+            } else {
+                let mut members: Vec<String> = vec!["    var tag : Int = 0\n".to_string()];
+                for (vi, (_variant, payload)) in def.variants.iter().enumerate() {
+                    for (pi, p) in payload.iter().enumerate() {
+                        members.push(format!(
+                            "    var v{vi}_{pi} : {} = {};\n",
+                            kt_type(p),
+                            kt_default(p)
+                        ));
+                    }
+                }
+                out.push_str(&format!("class {} {{\n{}}}\n\n", def.name, members.concat()));
+            }
+        }
+        out
+    }
+
+    fn struct_lit(&self, type_name: &str, fields: &[(String, String)]) -> Option<String> {
+        if fields.is_empty() {
+            return Some(format!("{type_name}()"));
+        }
+        let inits: Vec<String> = fields
+            .iter()
+            .map(|(f, v)| format!("it.{} = {v}", kt_ident(f)))
+            .collect();
+        Some(format!("{type_name}().also {{ {} }}", inits.join("; ")))
+    }
+
+    fn field_access(&self, target: &str, field: &str) -> Option<String> {
+        Some(format!("{target}.{}", kt_ident(field)))
+    }
+
+    fn field_assign_stmt(&self, target: &str, field: &str, value: &str) -> Option<String> {
+        let t = self.atom(target, &HashMap::new());
+        Some(format!("        {t}.{} = {value};\n", kt_ident(field)))
+    }
+
+    fn enum_construct(
+        &self,
+        defs: &[TypeDef],
+        enum_name: &str,
+        variant: &str,
+        payload: &[String],
+        _ty: &str,
+    ) -> Option<String> {
+        let def = defs.iter().find(|d| d.name == enum_name && d.is_enum)?;
+        let vi = def.variants.iter().position(|(v, _)| v == variant)?;
+        let mut init = format!("it.tag = {vi}");
+        for (pi, value) in payload.iter().enumerate() {
+            init.push_str(&format!("; it.v{vi}_{pi} = {value}"));
+        }
+        Some(format!("{enum_name}().also {{ {init} }}"))
+    }
+
+    fn enum_test(&self, defs: &[TypeDef], line: &str) -> Option<String> {
+        let line = line.trim().trim_end_matches(';');
+        let rest = line.strip_prefix("test ")?;
+        let (lhs, rhs) = rest.split_once(" = enum_match(")?;
+        let result = lhs.trim();
+        let close = rhs.rfind(") -> [")?;
+        let args = &rhs[..close];
+        let temps: Vec<String> = rhs[close + 6..]
+            .trim_end_matches(']')
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let (scrutinee, rest2) = args.split_once(", ")?;
+        let (enum_name, variant) = rest2.rsplit_once('.')?;
+        let enum_name = enum_name.trim();
+        let variant = variant.trim();
+        let def = defs.iter().find(|d| d.name == enum_name && d.is_enum)?;
+        let vi = def.variants.iter().position(|(v, _)| v == variant)?;
+        let vp = def.variants[vi].1.clone();
+        let empty: HashMap<String, String> = HashMap::new();
+        let scrutinee_kt = self.atom(scrutinee.trim(), &empty);
+        let result_kt = kt_ident(result.trim_start_matches('%').trim_start_matches('$'));
+        let mut out = String::new();
+        out.push_str(&format!(
+            "        val __et_{result_kt} : {enum_name} = {scrutinee_kt};\n"
+        ));
+        for (pi, p) in vp.iter().enumerate() {
+            let t = temps.get(pi).cloned().unwrap_or_default();
+            out.push_str(&format!(
+                "        var {} : {} = {};\n",
+                kt_ident(t.trim_start_matches('%').trim_start_matches('$')),
+                kt_type(p),
+                kt_default(p)
+            ));
+        }
+        out.push_str(&format!(
+            "        val {result_kt} : Boolean = (__et_{result_kt}.tag == {vi});\n"
+        ));
+        for (pi, _p) in vp.iter().enumerate() {
+            let t = temps.get(pi).cloned().unwrap_or_default();
+            let cname = kt_ident(t.trim_start_matches('%').trim_start_matches('$'));
+            out.push_str(&format!(
+                "        if (__et_{result_kt}.tag == {vi}) {{ {cname} = __et_{result_kt}.v{vi}_{pi}; }}\n"
+            ));
+        }
+        Some(out)
+    }
+
+    fn phi_decl(&self, ty: &str, name: &str) -> Option<String> {
+        let ident = kt_ident(name);
+        if self.declared.borrow().contains(&ident) {
+            return None;
+        }
+        self.declared.borrow_mut().insert(ident.clone());
+        Some(format!(
+            "        var {} : {} = {};\n",
+            ident,
+            kt_type(ty),
+            kt_default(ty)
+        ))
+    }
+
+    fn binop(
+        &self,
+        op: &str,
+        l: &str,
+        r: &str,
+        l_ty: Option<&str>,
+        r_ty: Option<&str>,
+    ) -> Option<String> {
+        let sym = match op {
+            "MULTIPLY" => "*",
+            "DIVIDE" => "/",
+            "REMAINDER" => "%",
+            "SUBTRACT" => "-",
+            "ADD" => "+",
+            "LESSEQUAL" => "<=",
+            "GREATEREQUAL" => ">=",
+            "LESS" => "<",
+            "GREATER" => ">",
+            "NOTEQUAL" => "!=",
+            "EQUAL" => "==",
+            "MINUS" => "-",
+            "PLUS" => "+",
+            "AND" => "&&",
+            "OR" => "||",
+            "NOT" => "!",
+            _ => op,
+        };
+        // Kotlin n'autorise pas `Long == Int` : les littéraux entiers MIR
+        // doivent être suffisés de `L` quand l'opérande est typé Long.
+        let l = if l.parse::<i64>().is_ok() && !l.contains('L') {
+            format!("{l}L")
+        } else {
+            l.to_string()
+        };
+        let r = if r.parse::<i64>().is_ok() && !r.contains('L') {
+            format!("{r}L")
+        } else {
+            r.to_string()
+        };
+        let lt = l_ty.map(kt_type).unwrap_or_default();
+        let rt = r_ty.map(kt_type).unwrap_or_default();
+        let l_f = lt == "Double";
+        let r_f = rt == "Double";
+        if l_f || r_f {
+            let l2 = if l_f { l.to_string() } else { format!("({l}).toDouble()") };
+            let r2 = if r_f { r.to_string() } else { format!("({r}).toDouble()") };
+            return Some(format!("({l2} {sym} {r2})"));
+        }
+        match op {
+            "AND" => return Some(format!("({l} && {r})")),
+            "OR" => return Some(format!("({l} || {r})")),
+            "NOT" => return Some(format!("!({l})")),
+            // comparaisons : Kotlin exige des opérandes du même type (d'où le suffixe L)
+            "LESSEQUAL" | "GREATEREQUAL" | "LESS" | "GREATER" | "NOTEQUAL" | "EQUAL" => {
+                return Some(format!("({l} {sym} {r})"))
+            }
+            // arithmétique entière/réelle : Kotlin exige des opérandes du
+            // même type (d'où le suffixe L ci-dessus) et accepte le parenthésage.
+            "MULTIPLY" | "DIVIDE" | "REMAINDER" | "SUBTRACT" | "ADD" | "MINUS" | "PLUS" => {
+                return Some(format!("({l} {sym} {r})"))
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
+/// Émission complète d'un programme Kotlin (runtime + fonctions + entrée).
+/// Le nom `main` est renommé `mathlogMain` et exposé par `runMathlog()`,
+/// qui renvoie la sortie complète (utilisée par l'activité Android et par les
+/// tests JVM pour comparer à l'interpréteur).
+pub fn emit_kotlin(mir: &str) -> String {
+    let mut src = emit(mir, &KotlinBackend::new());
+    let has_main = parse_functions(mir).iter().any(|f| f.name == "main");
+    if has_main {
+        src.push_str("\nfun runMathlog(): String {\n    __out.setLength(0)\n    mathlogMain()\n    return __out.toString()\n}\n");
+    }
+    src
+}
+
+/// Projet Android (Kotlin, sans dépendance externe : Activity + TextView/Button,
+/// pas de Compose) généré à partir du MIR. Le même fichier MathlogProgram.kt
+/// compile aussi pour la JVM (tests) : aucun import Android dans le cœur.
+pub fn android_project_files(mir: &str) -> Vec<(&'static str, String)> {
+    let program = format!("package com.mathlog.app\n\n{}", emit_kotlin(mir));
+    vec![
+        ("settings.gradle.kts", include_str!("android/settings.gradle.kts").to_string()),
+        ("build.gradle.kts", include_str!("android/build.gradle.kts").to_string()),
+        (
+            "gradle.properties",
+            "org.gradle.jvmargs=-Xmx2g\nkotlin.code.style=official\n".to_string(),
+        ),
+        ("app/build.gradle.kts", include_str!("android/app/build.gradle.kts").to_string()),
+        (
+            "app/src/main/AndroidManifest.xml",
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\">\n    <application android:label=\"Mathlog\" android:allowBackup=\"false\">\n        <activity android:name=\".MainActivity\" android:exported=\"true\">\n            <intent-filter>\n                <action android:name=\"android.intent.action.MAIN\" />\n                <category android:name=\"android.intent.category.LAUNCHER\" />\n            </intent-filter>\n        </activity>\n    </application>\n</manifest>\n"
+                .to_string(),
+        ),
+        (
+            "app/src/main/java/com/mathlog/app/MainActivity.kt",
+            include_str!("android/MainActivity.kt").to_string(),
+        ),
+        ("app/src/main/java/com/mathlog/app/MathlogProgram.kt", program),
+    ]
 }
 
 

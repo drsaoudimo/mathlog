@@ -1,7 +1,7 @@
 use mathlog::mir_backend::{
     build_and_run_c, build_and_run_c_sdl, build_and_run_csharp, build_and_run_js,
-    build_and_run_rs, emit_c, emit_c_game, emit_csharp, emit_csharp_winforms,
-    emit_js, emit_rs, windows_csproj,
+    android_project_files, build_and_run_rs, emit_c, emit_c_game, emit_csharp, emit_csharp_winforms,
+    emit_js, emit_kotlin, emit_rs, windows_csproj,
 };
 use mathlog::{analyze_program, format_diagnostic, load_program, run_program};
 use std::env;
@@ -16,8 +16,8 @@ fn usage() {
          \x20 mlc check <file.mlog>              semantic/type check\n\
          \x20 mlc mir   <file.mlog>              print Mathlog IR\n\
          \x20 mlc run   <file.mlog>              execute with the bootstrap interpreter
-                  \x20 mlc run   <file.mlog> --target c|js|rust|wasm|web|csharp|game|windows  compile and run
-                                   \x20 mlc build <file.mlog> --target c|js|rust|wasm|web|csharp|game|windows [-o dir] [--run]
+                  \x20 mlc run   <file.mlog> --target c|js|rust|wasm|web|csharp|game|windows|kotlin  compile and run
+                  \x20 mlc build <file.mlog> --target c|js|rust|wasm|web|csharp|game|windows|kotlin|android [-o dir] [--run]
          \x20                                       emit artifacts (and run with --run)\n\
          \x20 mlc --help"
     );
@@ -285,6 +285,10 @@ fn main() -> ExitCode {
             print!("{mir}");
             ExitCode::SUCCESS
         }
+        "kt" | "kotlin" => {
+            print!("{}", emit_kotlin(&mir));
+            ExitCode::SUCCESS
+        }
         "run" => {
             // sans --target, `run` utilise l'interpréteur (comportement d'origine)
             if !target_set {
@@ -453,6 +457,92 @@ fn main() -> ExitCode {
                     }
                 }
                 println!("écrit : {dir}/index.html (autonome, JS inline) et {dir}/app.js");
+                return ExitCode::SUCCESS;
+            }
+            if target == "kotlin" || target == "android" {
+                // Projet Android (Gradle + Kotlin) généré depuis le MIR ; le
+                // cœur MathlogProgram.kt est du Kotlin pur (pas d'import Android)
+                // et se compile aussi pour la JVM. Avec --run, on le compile
+                // avec kotlinc si disponible et on compare à l'interpréteur.
+                let files = android_project_files(&mir);
+                for (name, content) in &files {
+                    let p = Path::new(&dir).join(name);
+                    if let Some(parent) = p.parent() {
+                        fs::create_dir_all(parent).ok();
+                    }
+                    fs::write(&p, content).expect("write android project");
+                }
+                println!("écrit : {dir} (projet Android Gradle + Kotlin)");
+                if want_run {
+                    let core = Path::new(&dir)
+                        .join("app/src/main/java/com/mathlog/app/MathlogProgram.kt");
+                    let tmp = std::env::temp_dir().join(format!("mlc_android_{}", std::process::id()));
+                    let _ = fs::remove_dir_all(&tmp);
+                    fs::create_dir_all(&tmp).ok();
+                    fs::write(
+                        tmp.join("Runner.kt"),
+                        "package com.mathlog.app\nfun main() { System.out.print(runMathlog()) }\n",
+                    )
+                    .ok();
+                    let compile = Command::new("kotlinc")
+                        .arg("-nowarn")
+                        .arg("-include-runtime")
+                        .arg("-d")
+                        .arg(tmp.join("app.jar"))
+                        .arg(&core)
+                        .arg(tmp.join("Runner.kt"))
+                        .output();
+                    match compile {
+                        Ok(o) if o.status.success() => {
+                            match Command::new("java")
+                                .arg("-jar")
+                                .arg(tmp.join("app.jar"))
+                                .output()
+                            {
+                                Ok(r) if r.status.success() => {
+                                    let got = String::from_utf8_lossy(&r.stdout).to_string();
+                                    match run_program(&program) {
+                                        Ok(expected) => {
+                                            if got == expected.output {
+                                                print!("{got}");
+                                                println!("[android/jvm] OK — sortie identique à l'interpréteur");
+                                                let _ = fs::remove_dir_all(&tmp);
+                                                return ExitCode::SUCCESS;
+                                            }
+                                            eprintln!("[android/jvm] sortie différente\n--- got ---\n{got}\n--- expected ---\n{}", expected.output);
+                                            let _ = fs::remove_dir_all(&tmp);
+                                            return ExitCode::FAILURE;
+                                        }
+                                        Err(e) => {
+                                            eprintln!("{e}");
+                                            let _ = fs::remove_dir_all(&tmp);
+                                            return ExitCode::FAILURE;
+                                        }
+                                    }
+                                }
+                                Ok(r) => {
+                                    eprintln!("{}", String::from_utf8_lossy(&r.stderr));
+                                    let _ = fs::remove_dir_all(&tmp);
+                                    return ExitCode::FAILURE;
+                                }
+                                Err(e) => {
+                                    eprintln!("cannot run jar: {e}");
+                                    let _ = fs::remove_dir_all(&tmp);
+                                    return ExitCode::FAILURE;
+                                }
+                            }
+                        }
+                        Ok(o) => {
+                            eprintln!("kotlinc:\n{}", String::from_utf8_lossy(&o.stderr));
+                            let _ = fs::remove_dir_all(&tmp);
+                            return ExitCode::FAILURE;
+                        }
+                        Err(e) => {
+                            println!("[android] kotlinc indisponible ({e}) : projet généré, compilation JVM non vérifiée");
+                            let _ = fs::remove_dir_all(&tmp);
+                        }
+                    }
+                }
                 return ExitCode::SUCCESS;
             }
             if target == "rust" {
