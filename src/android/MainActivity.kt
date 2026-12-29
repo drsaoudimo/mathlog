@@ -23,7 +23,7 @@ class MainActivity : Activity() {
         }
         val run = Button(this).apply {
             text = "Run"
-            setOnClickListener { out.text = MathlogProgram.runMathlog() }
+            setOnClickListener { out.text = runMathlog() }
         }
         val scroll = ScrollView(this)
         scroll.addView(out)
@@ -32,6 +32,6 @@ class MainActivity : Activity() {
         root.addView(run)
         root.addView(scroll, 1)
         setContentView(root)
-        out.text = MathlogProgram.runMathlog()
+        out.text = runMathlog()
     }
 }
