@@ -103,6 +103,21 @@ cargo run --bin mljs -- build examples/hello.mlog -o build/hello-web
 - إضافة قابم جديد (Kotlin/Android، C#/Windows، raylib) = تطبيق `Backend`
   فقط: نوع الإخراج، التعليمة، الحالة العامة، phi، والجداول. لا يتغيّر المترجم.
 
+## آلة حاسبة علمية مكتوبة بـ Mathlog (ويب)
+
+`examples/scicalc.mlog` محرّك آلة حاسبة علمية كامل بلغة Mathlog نفسها: محلّل
+تنازلي نقي (عائلتا دوال `end_*`/`val_*` بلا حالة مشتركة)، أولويات، `^` و`!`،
+دوال علمية (`exp`/`ln`/`pow` بمتسلسلات مكتوبة بالمثال نفسه)، ومتغيرات في بيئة
+نصّية كسولة (`x=2+3;y=x*2;`). يُترجَم إلى JavaScript عبر `mljs` ويُقدَّم كصفحة
+ويب في `web/scicalc/` (واجهة فقط — كل حساب يمرّ عبر دوال Mathlog المولَّدة).
+
+```sh
+cargo run --bin mlc -- run examples/scicalc.mlog      # عرض توضيحي بالمفسّر
+bash web/scicalc/build.sh                              # web/scicalc/dist/{app.js,index.html}
+```
+
+`vercel.json` يبني الصفحة على Vercel (تثبيت Rust ثم `build.sh`).
+
 ## ما لم يُنفّذ بعد
 
 LLVM Backend، Self-hosting الكامل (توجد نماذج أولية فقط في `examples/mini_*.mlog`)،
