@@ -808,3 +808,28 @@ fn kotlin_parity_runs_when_toolchain_present() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn precision_2p53_matches_across_backends() {
+    // Régression : un élément de tableau i64 > 2^53 ne doit pas passer par f64.
+    // Avant le correctif (cast `(double)` dans le backend C), C imprimait
+    // false/0 au lieu de true/1 (perte d'exactitude au-delà de 2^53).
+    let src = r#"fn main() -> i32 {
+  let a = [9007199254740993];
+  let x: i64 = a[0];
+  print(x == 9007199254740993);
+  let y: i64 = x - 9007199254740992;
+  print(y);
+  return 0;
+}
+"#;
+    let expected = mathlog::run_source(src)
+        .unwrap_or_else(|e| panic!("interpréteur : {e}"))
+        .output;
+    let mir = mathlog::mir_of_source(src).expect("MIR");
+    let c = mathlog::mir_backend::build_and_run_c(&mathlog::mir_backend::emit_c(&mir))
+        .unwrap_or_else(|e| panic!("backend C : {e}"));
+    assert_eq!(expected, c, "le backend C doit préserver l'exactitude au-delà de 2^53");
+    assert!(c.contains("true"), "C : la comparaison doit être vraie, obtenu : {c}");
+    assert!(c.contains('1'), "C : la différence doit être 1, obtenu : {c}");
+}

@@ -1106,7 +1106,9 @@ impl Backend for CBackend {
         if ty.contains("string") {
             format!("{}[{}]", arr, idx)
         } else {
-            format!("(double){}[{}]", arr, idx)
+            // No (double) cast: it forced every integer element through f64,
+            // losing exactness above 2^53 and costing a round-trip.
+            format!("{}[{}]", arr, idx)
         }
     }
 
