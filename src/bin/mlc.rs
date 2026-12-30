@@ -889,6 +889,7 @@ fn main() -> ExitCode {
                 .arg(Path::new(&dir).join("main.c"))
                 .arg("-o")
                 .arg(Path::new(&dir).join("app"))
+                .arg("-O3")
                 .arg("-lm")
                 .status()
                 .map(|s| s.success())
