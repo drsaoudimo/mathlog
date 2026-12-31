@@ -118,37 +118,26 @@ cargo run --bin mljs -- build examples/hello.mlog -o build/hello-web
 - إضافة قابم جديد (Kotlin/Android، C#/Windows، raylib) = تطبيق `Backend`
   فقط: نوع الإخراج، التعليمة، الحالة العامة، phi، والجداول. لا يتغيّر المترجم.
 
-## متصفح إنترنت نصّي بلغة Mathlog (Linux)
+## متصفح ويب جرافيكي بلغة Mathlog
 
-يوجد نموذج عامل في `browser/mathlog_browser.mlog`: محلّل HTML، عرض نصّي،
-استخراج الروابط، Redirects، وسجل Back/Forward مكتوبة كلها بـ Mathlog. طبقة
-`src/host.rs` تقتصر على خدمات Linux (TCP/HTTP، الملفات، arguments، stdin، وHTTPS
-عبر curl).
-
-**المتطلبات:** نظام Linux، وRust/Cargo بإصدار 1.75 أو أحدث مع linker يعمل،
-و`curl` على `PATH` للطلبات HTTPS فقط. HTTP العادي لا يحتاج curl. لا توجد
-اعتماديات Rust خارجية. اختبارات Backend الكاملة قد تحتاج GCC وNode.js أيضاً.
-
-من جذر المستودع:
+الواجهة الحالية هي متصفح جرافيكي في متصفح عادي: تعرض HTML، وتنفّذ مجموعة
+محدودة من JavaScript (متغيرات، دوال، وأحداث أساسية) عبر محرّك مكتوب بـ Mathlog
+في `browser/js_subset.mlog` و`browser/mathlog_web.mlog`. لا يدّعي هذا المتصفح
+دعم JavaScript كاملاً أو متصفح Chrome مكتمل.
 
 ```sh
-cargo test                 # اختياري: فحص المترجم والاختبارات
-./browser/build.sh         # بناء mlc ثم المتصفح الأصلي
-./browser/dist/app https://example.com
-./browser/dist/app http://127.0.0.1:8080/page --links
+cargo test                 # اختبارات المترجم والويب
+./browser/build.sh         # ينتج browser/dist/index.html وapp.js
+python3 browser/serve.py --directory browser/dist --port 8080
+# افتح http://localhost:8080/
 ```
 
-وللتثبيت من فرع العمل على GitHub:
+الصفحة التجريبية تحتوي زر Increment يختبر دورة DOM → حدث → محرّك Mathlog.
+واجهة `browser/index.html` هي الطبقة الرسومية والرقيقة فقط؛ `fetch` وإرسال
+الأحداث إلى Host. التفاصيل والقيود والاختبارات في `browser/README.md`.
 
-```sh
-git clone https://github.com/drsaoudimo/mathlog.git
-cd mathlog
-git checkout arena/14ebf3e3-mathlog
-./browser/build.sh
-```
-
-هذا متصفح نصّي أساسي، وليس متصفحاً جرافيكياً مكتملاً: لا ينفّذ JavaScript ولا
-يعرض CSS/الصور/التبويبات. التفاصيل وأوامر التشغيل والقيود في `browser/README.md`.
+النموذج النصي الأصلي في `browser/mathlog_browser.mlog` لم يعد واجهة Build أو
+التشغيل؛ يبقى فقط كمرجع تراجعي للأساس السابق.
 
 ## آلة حاسبة علمية مكتوبة بـ Mathlog (ويب)
 

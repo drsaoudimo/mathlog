@@ -1,0 +1,357 @@
+module mathlog_web;
+
+use "js_subset.mlog";
+
+// Graphical browser application.  HTML tokenization, script extraction,
+// JavaScript-subset execution, DOM updates, and browser state all live in
+// Mathlog.  The HTML page and a small event/fetch bridge are only the host UI.
+
+fn html_tag_end(html: string, start: i64) -> i64 {
+    let mut quote: string = "";
+    let mut i: i64 = start;
+    while i < len(html) {
+        let mut c: string = js_ch(html, i);
+        if quote == "" {
+            if c == ">" {
+                return i;
+            }
+            if c == "\"" || c == "'" {
+                quote = c;
+            }
+        } else if c == quote {
+            quote = "";
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn html_boundary(c: string) -> bool {
+    return c == "" || c == ">" || c == "/" || c == " " || c == "\t" || c == "\n" || c == "\r";
+}
+
+fn html_tag_name(raw: string) -> string {
+    let mut s: string = str_trim(raw);
+    if str_starts_with(s, "/") {
+        s = str_trim(str_slice(s, 1, len(s)));
+    }
+    let mut i: i64 = 0;
+    while i < len(s) {
+        let mut c: string = js_ch(s, i);
+        if c == " " || c == "\t" || c == "\n" || c == "\r" || c == "/" {
+            break;
+        }
+        i = i + 1;
+    }
+    return str_ascii_lower(str_slice(s, 0, i));
+}
+
+fn html_extract_scripts(html: string) -> string {
+    let mut lower: string = str_ascii_lower(html);
+    let mut scripts: string = "";
+    let mut p: i64 = 0;
+    while p < len(html) {
+        let mut rel: i64 = str_find(str_slice(lower, p, len(lower)), "<script");
+        if rel < 0 {
+            break;
+        }
+        let mut open: i64 = p + rel;
+        let mut after: i64 = open + 7;
+        if after < len(html) && !html_boundary(js_ch(lower, after)) {
+            p = after;
+            continue;
+        }
+        let mut tag_end: i64 = html_tag_end(html, after);
+        if tag_end < 0 {
+            break;
+        }
+        let mut close_rel: i64 = str_find(str_slice(lower, tag_end + 1, len(lower)), "</script");
+        let mut body_end: i64 = len(html);
+        let mut next: i64 = len(html);
+        if close_rel >= 0 {
+            body_end = tag_end + 1 + close_rel;
+            let mut close_end: i64 = html_tag_end(html, body_end + 8);
+            if close_end >= 0 {
+                next = close_end + 1;
+            }
+        }
+        scripts = scripts + str_slice(html, tag_end + 1, body_end) + "\n";
+        p = next;
+    }
+    return scripts;
+}
+
+fn html_clean_tag(raw: string) -> string {
+    let mut s: string = str_trim(raw);
+    if s == "" || str_starts_with(s, "/") {
+        return raw;
+    }
+    let mut name_end: i64 = 0;
+    while name_end < len(s) {
+        let mut c: string = js_ch(s, name_end);
+        if c == " " || c == "\t" || c == "\n" || c == "\r" || c == "/" {
+            break;
+        }
+        name_end = name_end + 1;
+    }
+    let mut out: string = str_slice(s, 0, name_end);
+    let mut i: i64 = name_end;
+    while i < len(s) {
+        while i < len(s) && (js_ch(s, i) == " " || js_ch(s, i) == "\t" || js_ch(s, i) == "\n" || js_ch(s, i) == "\r") {
+            i = i + 1;
+        }
+        if i >= len(s) {
+            break;
+        }
+        if js_ch(s, i) == "/" {
+            out = out + "/";
+            i = i + 1;
+            continue;
+        }
+        let mut attr_start: i64 = i;
+        while i < len(s) {
+            let mut c: string = js_ch(s, i);
+            if c == " " || c == "\t" || c == "\n" || c == "\r" || c == "=" || c == "/" {
+                break;
+            }
+            i = i + 1;
+        }
+        let mut attr: string = str_ascii_lower(str_slice(s, attr_start, i));
+        while i < len(s) && (js_ch(s, i) == " " || js_ch(s, i) == "\t") {
+            i = i + 1;
+        }
+        let mut value: string = "";
+        let mut has_value: bool = false;
+        if i < len(s) && js_ch(s, i) == "=" {
+            has_value = true;
+            i = i + 1;
+            while i < len(s) && (js_ch(s, i) == " " || js_ch(s, i) == "\t") {
+                i = i + 1;
+            }
+            if i < len(s) && (js_ch(s, i) == "\"" || js_ch(s, i) == "'") {
+                let mut quote: string = js_ch(s, i);
+                i = i + 1;
+                let mut value_start: i64 = i;
+                while i < len(s) && js_ch(s, i) != quote {
+                    i = i + 1;
+                }
+                value = str_slice(s, value_start, i);
+                if i < len(s) {
+                    i = i + 1;
+                }
+            } else {
+                let mut value_start: i64 = i;
+                while i < len(s) && js_ch(s, i) != " " && js_ch(s, i) != "\t" && js_ch(s, i) != "\n" && js_ch(s, i) != "\r" {
+                    i = i + 1;
+                }
+                value = str_slice(s, value_start, i);
+            }
+        }
+        // Inline event handlers would otherwise run as native browser JS,
+        // bypassing the Mathlog subset.  Drop them at the HTML boundary.
+        if !str_starts_with(attr, "on") && attr != "srcdoc" {
+            out = out + " " + str_slice(s, attr_start, attr_start + len(attr));
+            if has_value {
+                out = out + "=\"" + value + "\"";
+            }
+        }
+    }
+    return out;
+}
+
+// Remove script/noscript elements before assigning innerHTML.  Styles are kept
+// for basic graphical rendering; inline event attributes are removed by
+// html_clean_tag so they cannot bypass the Mathlog interpreter.
+fn html_sanitize(html: string) -> string {
+    let mut lower: string = str_ascii_lower(html);
+    let mut out: string = "";
+    let mut p: i64 = 0;
+    while p < len(html) {
+        let mut rel: i64 = str_find(str_slice(lower, p, len(lower)), "<");
+        if rel < 0 {
+            out = out + str_slice(html, p, len(html));
+            break;
+        }
+        let mut left: i64 = p + rel;
+        out = out + str_slice(html, p, left);
+        let mut right: i64 = html_tag_end(html, left + 1);
+        if right < 0 {
+            out = out + str_slice(html, left, len(html));
+            break;
+        }
+        let mut raw: string = str_slice(html, left + 1, right);
+        let mut name: string = html_tag_name(raw);
+        let mut closing: bool = str_starts_with(str_trim(raw), "/");
+        if !closing && (name == "script" || name == "noscript") {
+            let mut close_marker: string = "</" + name;
+            let mut close_rel: i64 = str_find(str_slice(lower, right + 1, len(lower)), close_marker);
+            if close_rel < 0 {
+                p = len(html);
+                continue;
+            }
+            let mut close: i64 = right + 1 + close_rel;
+            let mut close_end: i64 = html_tag_end(html, close + 2);
+            if close_end < 0 {
+                p = len(html);
+            } else {
+                p = close_end + 1;
+            }
+            continue;
+        }
+        out = out + "<" + html_clean_tag(raw) + ">";
+        p = right + 1;
+    }
+    return out;
+}
+
+fn html_body_fragment(html: string) -> string {
+    let mut lower: string = str_ascii_lower(html);
+    let mut body_rel: i64 = str_find(lower, "<body");
+    if body_rel < 0 {
+        return html;
+    }
+    let mut tag_end: i64 = html_tag_end(html, body_rel + 5);
+    if tag_end < 0 {
+        return html;
+    }
+    let mut close_rel: i64 = str_find(str_slice(lower, tag_end + 1, len(lower)), "</body>");
+    if close_rel < 0 {
+        return str_slice(html, tag_end + 1, len(html));
+    }
+    return str_slice(html, tag_end + 1, tag_end + 1 + close_rel);
+}
+
+fn browser_sample_html() -> string {
+    return "<!doctype html><html><head><title>Mathlog Browser</title></head><body><h1>Mathlog graphical browser</h1><p>This page and its JavaScript-subset handler are interpreted by Mathlog.</p><button id=\"increment\">Increment</button> <output id=\"output\">0</output><script>var count = 0; document.getElementById(\"increment\").addEventListener(\"click\", function() { count = count + 1; document.getElementById(\"output\").textContent = String(count); });</script></body></html>";
+}
+
+fn browser_count(key: string) -> i64 {
+    let mut text: string = js_state_get(key);
+    if text == "" {
+        return 0;
+    }
+    return str_to_f64(text) as i64;
+}
+
+fn browser_push(stack: string, url: string, html: string) -> string {
+    let mut count: i64 = browser_count(stack + "_count");
+    let mut index: string = format_i64(count);
+    js_state_set(stack + "_" + index + "_url", url);
+    js_state_set(stack + "_" + index + "_html", html);
+    js_state_set(stack + "_count", format_i64(count + 1));
+    return "";
+}
+
+fn browser_render(html: string, url: string) -> string {
+    let mut clean: string = html_sanitize(html_body_fragment(html));
+    let mut scripts: string = html_extract_scripts(html);
+    dom_set_html(clean);
+    js_state_set("__browser_html", html);
+    js_state_set("__browser_url", url);
+    js_state_set("__browser_program", scripts);
+    js_state_set("__browser_env", "");
+    let mut result: string = js_exec(scripts, "");
+    if js_is_error(result) {
+        js_state_set("__browser_env", result);
+        return result;
+    }
+    js_state_set("__browser_env", result);
+    return "";
+}
+
+fn browser_open(html: string, url: string) -> string {
+    let mut old_html: string = js_state_get("__browser_html");
+    let mut old_url: string = js_state_get("__browser_url");
+    if old_html != "" && old_url != url {
+        browser_push("__browser_back", old_url, old_html);
+        js_state_set("__browser_forward_count", "0");
+    }
+    return browser_render(html, url);
+}
+
+fn browser_back() -> string {
+    let mut count: i64 = browser_count("__browser_back_count");
+    if count == 0 {
+        return js_error("no previous page");
+    }
+    let mut index: i64 = count - 1;
+    let mut suffix: string = format_i64(index);
+    let mut url: string = js_state_get("__browser_back_" + suffix + "_url");
+    let mut html: string = js_state_get("__browser_back_" + suffix + "_html");
+    browser_push("__browser_forward", js_state_get("__browser_url"), js_state_get("__browser_html"));
+    js_state_set("__browser_back_count", format_i64(index));
+    return browser_render(html, url);
+}
+
+fn browser_forward() -> string {
+    let mut count: i64 = browser_count("__browser_forward_count");
+    if count == 0 {
+        return js_error("no next page");
+    }
+    let mut index: i64 = count - 1;
+    let mut suffix: string = format_i64(index);
+    let mut url: string = js_state_get("__browser_forward_" + suffix + "_url");
+    let mut html: string = js_state_get("__browser_forward_" + suffix + "_html");
+    browser_push("__browser_back", js_state_get("__browser_url"), js_state_get("__browser_html"));
+    js_state_set("__browser_forward_count", format_i64(index));
+    return browser_render(html, url);
+}
+
+fn browser_run(source: string) -> string {
+    let mut old_program: string = js_state_get("__browser_program");
+    let mut program: string = old_program;
+    if source != "" {
+        if program != "" {
+            program = program + "\n";
+        }
+        program = program + source;
+    }
+    js_state_set("__browser_program", program);
+    let mut env: string = js_state_get("__browser_env");
+    let mut result: string = js_exec(program, env);
+    if js_is_error(result) {
+        js_state_set("__browser_env", result);
+        return result;
+    }
+    js_state_set("__browser_env", result);
+    return "";
+}
+
+fn browser_dispatch(id: string, event: string) -> string {
+    let mut program: string = js_state_get("__browser_program");
+    let mut env: string = js_state_get("__browser_env");
+    let mut result: string = js_dispatch(id, event, program, env);
+    if js_is_error(result) {
+        js_state_set("__browser_env", result);
+        return result;
+    }
+    js_state_set("__browser_env", result);
+    return "";
+}
+
+fn browser_reload() -> string {
+    let mut html: string = js_state_get("__browser_html");
+    let mut url: string = js_state_get("__browser_url");
+    return browser_render(html, url);
+}
+
+fn browser_current_url() -> string {
+    return js_state_get("__browser_url");
+}
+
+fn browser_current_html() -> string {
+    return js_state_get("__browser_html");
+}
+
+fn browser_boot() -> string {
+    if js_state_get("__browser_html") == "" {
+        return browser_open(browser_sample_html(), "about:blank");
+    }
+    return "";
+}
+
+// The native interpreter entry point is intentionally quiet.  The web shell
+// calls browser_boot explicitly, which also makes Node smoke tests deterministic.
+fn main() -> i32 {
+    return 0;
+}

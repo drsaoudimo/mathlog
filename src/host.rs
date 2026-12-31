@@ -20,6 +20,14 @@ pub struct MlHostState {
     pub error: String,
     pub file_error: String,
     pub headers: Vec<(String, String)>,
+    // In-memory browser facade used by the interpreter and native tests.  The
+    // JavaScript backend replaces these functions with real DOM/state calls.
+    pub dom_html: String,
+    pub dom_inner_html: Vec<(String, String)>,
+    pub dom_text: Vec<(String, String)>,
+    pub dom_values: Vec<(String, String)>,
+    pub js_state: Vec<(String, String)>,
+    pub alerts: Vec<String>,
 }
 
 static ML_HOST_STATE: OnceLock<Mutex<MlHostState>> = OnceLock::new();
@@ -173,6 +181,104 @@ pub fn ml_getenv(name: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Browser facade.  These are deliberately small runtime operations; HTML and
+// JavaScript interpretation remain in Mathlog.  Native tests can inspect the
+// same in-memory state without requiring a graphical display.
+// ---------------------------------------------------------------------------
+
+pub fn ml_dom_set_html(html: &str) -> i64 {
+    ml_lock_state().dom_html = html.to_string();
+    0
+}
+
+pub fn ml_dom_set_inner_html(id: &str, html: &str) -> i64 {
+    let mut state = ml_lock_state();
+    if id == "page" {
+        state.dom_html = html.to_string();
+    }
+    if let Some((_, current)) = state
+        .dom_inner_html
+        .iter_mut()
+        .find(|(element, _)| element == id)
+    {
+        *current = html.to_string();
+    } else {
+        state.dom_inner_html.push((id.to_string(), html.to_string()));
+    }
+    0
+}
+
+pub fn ml_dom_set_text(id: &str, text: &str) -> i64 {
+    let mut state = ml_lock_state();
+    if let Some((_, current)) = state
+        .dom_text
+        .iter_mut()
+        .find(|(element, _)| element == id)
+    {
+        *current = text.to_string();
+    } else {
+        state.dom_text.push((id.to_string(), text.to_string()));
+    }
+    0
+}
+
+pub fn ml_dom_get_text(id: &str) -> String {
+    ml_lock_state()
+        .dom_text
+        .iter()
+        .find(|(element, _)| element == id)
+        .map(|(_, text)| text.clone())
+        .unwrap_or_default()
+}
+
+pub fn ml_dom_set_value(id: &str, value: &str) -> i64 {
+    let mut state = ml_lock_state();
+    if let Some((_, current)) = state
+        .dom_values
+        .iter_mut()
+        .find(|(element, _)| element == id)
+    {
+        *current = value.to_string();
+    } else {
+        state.dom_values.push((id.to_string(), value.to_string()));
+    }
+    0
+}
+
+pub fn ml_dom_get_value(id: &str) -> String {
+    ml_lock_state()
+        .dom_values
+        .iter()
+        .find(|(element, _)| element == id)
+        .map(|(_, value)| value.clone())
+        .unwrap_or_default()
+}
+
+pub fn ml_dom_alert(text: &str) -> i64 {
+    ml_lock_state().alerts.push(text.to_string());
+    0
+}
+
+pub fn ml_js_state_get(key: &str) -> String {
+    ml_lock_state()
+        .js_state
+        .iter()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value.clone())
+        .unwrap_or_default()
+}
+
+pub fn ml_js_state_set(key: &str, value: &str) -> i64 {
+    let mut state = ml_lock_state();
+    if let Some((_, current)) = state.js_state.iter_mut().find(|(name, _)| name == key) {
+        *current = value.to_string();
+    } else {
+        state.js_state.push((key.to_string(), value.to_string()));
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
 // String primitives.  Keeping these in the host runtime makes parsing large
 // HTML documents linear instead of repeatedly scanning with char_at().
 // ---------------------------------------------------------------------------
@@ -194,6 +300,33 @@ pub fn ml_array_join(values: &[String], separator: &str) -> String {
 }
 
 pub fn ml_format_i64(value: i64) -> String {
+    value.to_string()
+}
+
+/// Parse a JavaScript-like numeric literal for the small Mathlog JS runtime.
+/// Invalid input is represented by NaN so the Mathlog evaluator can report it.
+pub fn ml_str_to_f64(text: &str) -> f64 {
+    match text.trim() {
+        "Infinity" | "+Infinity" => f64::INFINITY,
+        "-Infinity" => f64::NEG_INFINITY,
+        "NaN" => f64::NAN,
+        other => other.parse::<f64>().unwrap_or(f64::NAN),
+    }
+}
+
+pub fn ml_format_f64(value: f64) -> String {
+    if value == 0.0 {
+        return "0".to_string();
+    }
+    if value.is_nan() {
+        return "NaN".to_string();
+    }
+    if value == f64::INFINITY {
+        return "Infinity".to_string();
+    }
+    if value == f64::NEG_INFINITY {
+        return "-Infinity".to_string();
+    }
     value.to_string()
 }
 
@@ -656,5 +789,26 @@ mod tests {
     fn rejects_unencoded_url_whitespace() {
         assert!(ml_parse_url("http://example.com/a b").is_err());
         assert!(ml_parse_url("http://example.com/\r\nX: y").is_err());
+    }
+
+    #[test]
+    fn javascript_number_conversion_handles_special_values() {
+        assert_eq!(ml_str_to_f64(" 2.5 "), 2.5);
+        assert_eq!(ml_str_to_f64("Infinity"), f64::INFINITY);
+        assert!(ml_str_to_f64("not-a-number").is_nan());
+        assert_eq!(ml_format_f64(-0.0), "0");
+        assert_eq!(ml_format_f64(f64::INFINITY), "Infinity");
+    }
+
+    #[test]
+    fn browser_facade_stores_dom_and_state_values() {
+        let id = format!("mathlog-test-{}", std::process::id());
+        assert_eq!(ml_dom_set_text(&id, "hello"), 0);
+        assert_eq!(ml_dom_get_text(&id), "hello");
+        assert_eq!(ml_dom_set_value(&id, "value"), 0);
+        assert_eq!(ml_dom_get_value(&id), "value");
+        assert_eq!(ml_js_state_set(&id, "a;b=c"), 0);
+        assert_eq!(ml_js_state_get(&id), "a;b=c");
+        assert_eq!(ml_dom_alert("notice"), 0);
     }
 }

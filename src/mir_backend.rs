@@ -1060,6 +1060,97 @@ function str_slice(s, a, b) {
   return s.substring(a, b);
 }
 function str_contains(h, n) { return String(h).indexOf(String(n)) >= 0; }
+function str_trim(s) { return String(s).trim(); }
+function str_replace(s, needle, replacement) {
+  s = String(s); needle = String(needle); replacement = String(replacement);
+  if (needle === "") return s;
+  return s.split(needle).join(replacement);
+}
+function str_starts_with(s, prefix) { return String(s).startsWith(String(prefix)); }
+function str_ends_with(s, suffix) { return String(s).endsWith(String(suffix)); }
+function str_ascii_lower(s) { return String(s).replace(/[A-Z]/g, c => c.toLowerCase()); }
+function str_ascii_upper(s) { return String(s).replace(/[a-z]/g, c => c.toUpperCase()); }
+function str_lower(s) { return String(s).toLowerCase(); }
+function str_upper(s) { return String(s).toUpperCase(); }
+function str_find(s, needle) { return String(s).indexOf(String(needle)); }
+function format_i64(v) { return String(Math.trunc(Number(v))); }
+function str_to_f64(s) {
+  if (typeof s === "number") return s;
+  var t = String(s).trim();
+  if (t === "") return NaN;
+  return Number(t);
+}
+function format_f64(v) {
+  if (typeof v === "number") {
+    if (Number.isNaN(v)) return "NaN";
+    if (v === Infinity) return "Infinity";
+    if (v === -Infinity) return "-Infinity";
+    return String(v);
+  }
+  return String(v);
+}
+/* Browser runtime facade.  Mathlog owns parsing and JSSubset execution; these
+ * functions only provide DOM and persistent state to the generated program. */
+var __mlJsState = {};
+function js_state_get(key) {
+  var k = String(key);
+  return Object.prototype.hasOwnProperty.call(__mlJsState, k) ? __mlJsState[k] : "";
+}
+function js_state_set(key, value) {
+  __mlJsState[String(key)] = String(value);
+  return 0;
+}
+function dom_set_html(html) {
+  if (typeof document !== "undefined") {
+    var page = document.getElementById("page");
+    if (page) page.innerHTML = String(html);
+  }
+  return 0;
+}
+function dom_set_inner_html(id, html) {
+  html = String(html);
+  // The Mathlog page sanitizer is hoisted with the generated application.
+  // Keep arbitrary innerHTML writes from bypassing its script/event boundary.
+  if (typeof html_sanitize === "function") html = html_sanitize(html);
+  if (typeof document !== "undefined") {
+    var element = document.getElementById(String(id));
+    if (element) element.innerHTML = html;
+  }
+  return 0;
+}
+function dom_set_text(id, text) {
+  if (typeof document !== "undefined") {
+    var element = document.getElementById(String(id));
+    if (element) element.textContent = String(text);
+  }
+  return 0;
+}
+function dom_get_text(id) {
+  if (typeof document !== "undefined") {
+    var element = document.getElementById(String(id));
+    if (element) return element.textContent || "";
+  }
+  return "";
+}
+function dom_set_value(id, value) {
+  if (typeof document !== "undefined") {
+    var element = document.getElementById(String(id));
+    if (element) element.value = String(value);
+  }
+  return 0;
+}
+function dom_get_value(id) {
+  if (typeof document !== "undefined") {
+    var element = document.getElementById(String(id));
+    if (element) return element.value == null ? "" : String(element.value);
+  }
+  return "";
+}
+function dom_alert(text) {
+  if (typeof alert === "function") alert(String(text));
+  else if (typeof console !== "undefined" && console.log) console.log(String(text));
+  return 0;
+}
 "#;
 
 impl Backend for JsBackend {
@@ -1651,7 +1742,10 @@ fn infer_type(expr: &str, types: &HashMap<String, String>) -> String {
         let fname = call.split('(').next().unwrap_or("").trim();
         return match fname {
             "len" | "args_count" | "http_status" | "file_write" | "eprint" | "str_find"
-            | "str_byte_len" | "str_find_byte" => "i64".to_string(),
+            | "str_byte_len" | "str_find_byte" | "dom_set_html" | "dom_set_text"
+            | "dom_alert" | "dom_set_value" | "dom_set_inner_html" | "js_state_set" => "i64".to_string(),
+            "str_to_f64" => "f64".to_string(),
+            "format_f64" | "dom_get_text" | "dom_get_value" | "js_state_get" => "string".to_string(),
             "format_hm" | "http_get" | "http_content_type" | "http_error"
             | "http_final_url" | "http_header" | "file_read" | "file_error" | "read_line"
             | "getenv" | "arg_at" | "format_i64" | "str_lower" | "str_ascii_lower" | "str_upper"
@@ -2174,6 +2268,12 @@ fn max<T: Into<f64>, U: Into<f64>>(a: T, b: U) -> f64 {
             }
             "arg_at" => Some(format!("ml_arg_at({})", args.trim())),
             "format_i64" => Some(format!("ml_format_i64({})", args.trim())),
+            "format_f64" => Some(format!("ml_format_f64({})", args.trim())),
+            "str_to_f64" => Some(format!("ml_str_to_f64(&{})", args.trim())),
+            "dom_set_html" | "dom_set_inner_html" | "dom_set_text" | "dom_get_text" | "dom_set_value"
+            | "dom_get_value" | "dom_alert" | "js_state_get" | "js_state_set" => {
+                Some(format!("ml_{name}({})", borrowed_args()))
+            }
             "str_byte_len" => Some(format!("ml_str_byte_len(&{})", args.trim())),
             "str_find_byte" => {
                 let parts = split_args(args);

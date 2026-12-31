@@ -806,16 +806,25 @@ impl TypeChecker<'_> {
                     .map_err(|error| error.located(*span))?;
                 Ok(ValueType::I64)
             }
-            "format_hm" => {
+            "format_hm" | "format_f64" => {
                 if arg_types.len() != 1 {
                     return Err(MathlogError::at(
-                        "'format_hm' expects exactly one argument",
+                        format!("'{name}' expects exactly one argument"),
                         *span,
                     ));
                 }
                 ensure_convertible(&arg_types[0], &ValueType::F64)
                     .map_err(|error| error.located(*span))?;
                 Ok(ValueType::String)
+            }
+            "str_to_f64" => {
+                if arg_types.len() != 1 || arg_types[0] != ValueType::String {
+                    return Err(MathlogError::at(
+                        "'str_to_f64' expects one string argument",
+                        *span,
+                    ));
+                }
+                Ok(ValueType::F64)
             }
             "char_at" => {
                 if arg_types.len() != 2 {
@@ -911,6 +920,41 @@ impl TypeChecker<'_> {
                         *span,
                     )),
                 }
+            }
+            // Browser runtime facade.  The Mathlog engine interprets HTML and
+            // the JS subset; these functions only cross the DOM/state boundary.
+            "dom_set_html" | "dom_alert" | "js_state_get" => {
+                if arg_types.len() != 1 || arg_types[0] != ValueType::String {
+                    return Err(MathlogError::at(
+                        format!("'{name}' expects one string argument"),
+                        *span,
+                    ));
+                }
+                Ok(if name == "js_state_get" {
+                    ValueType::String
+                } else {
+                    ValueType::I64
+                })
+            }
+            "dom_get_text" | "dom_get_value" => {
+                if arg_types.len() != 1 || arg_types[0] != ValueType::String {
+                    return Err(MathlogError::at(
+                        format!("'{name}' expects one string argument"),
+                        *span,
+                    ));
+                }
+                Ok(ValueType::String)
+            }
+            "dom_set_text" | "dom_set_value" | "dom_set_inner_html" | "js_state_set" => {
+                if arg_types.len() != 2
+                    || arg_types.iter().any(|ty| *ty != ValueType::String)
+                {
+                    return Err(MathlogError::at(
+                        format!("'{name}' expects two string arguments"),
+                        *span,
+                    ));
+                }
+                Ok(ValueType::I64)
             }
             // Host and string facilities used by native applications.  They
             // have explicit signatures here so the front end remains useful

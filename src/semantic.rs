@@ -31,9 +31,11 @@ pub fn analyze(program: &Program) -> Result<SemanticInfo> {
 /// vérificateur de types et les backends (voir `eval_call` / `check_call`).
 pub const BUILTIN_FUNCTIONS: &[&str] = &[
     "abs", "acos", "asin", "atan", "array_join", "array_push", "args_count", "arg_at", "ceil", "char_at", "cos",
-    "eprint", "file_error", "file_read", "file_write", "floor", "format_hm", "getenv",
+    "eprint", "file_error", "file_read", "file_write", "floor", "format_f64", "format_hm", "getenv",
     "http_content_type", "http_error", "http_final_url", "http_get", "http_header",
     "http_status", "len", "format_i64", "pi", "print", "print_raw", "read_line", "round", "sin", "sqrt",
+    "str_to_f64", "dom_set_html", "dom_set_inner_html", "dom_set_text", "dom_get_text", "dom_set_value", "dom_get_value", "dom_alert",
+    "js_state_get", "js_state_set",
     "str_contains", "str_ends_with", "str_find", "str_find_byte", "str_lower", "str_ascii_lower",
     "str_replace",
     "str_slice", "str_slice_bytes", "str_starts_with", "str_trim", "str_upper", "str_byte_len",

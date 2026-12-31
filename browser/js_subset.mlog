@@ -1,0 +1,1284 @@
+module js_subset;
+
+// A deliberately small JavaScript interpreter.  This file is Mathlog, not a
+// JavaScript evaluator hidden in the UI.  Values cross the Mathlog type system
+// as tagged strings because Mathlog has no dynamically typed Value type.
+// Tags: N:number, S:string, B:boolean, U:null/undefined, E:error.
+
+fn js_ch(s: string, i: i64) -> string {
+    if i < 0 || i >= len(s) {
+        return "";
+    }
+    return char_at(s, i);
+}
+
+fn js_space(c: string) -> bool {
+    return c == " " || c == "\t" || c == "\n" || c == "\r";
+}
+
+fn js_skip(s: string, p: i64) -> i64 {
+    let mut i: i64 = p;
+    while js_space(js_ch(s, i)) {
+        i = i + 1;
+    }
+    return i;
+}
+
+fn js_alpha(c: string) -> bool {
+    if c == "" {
+        return false;
+    }
+    return str_contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_", c);
+}
+
+fn js_digit(c: string) -> bool {
+    if c == "" {
+        return false;
+    }
+    return str_contains("0123456789", c);
+}
+
+fn js_ident(s: string) -> bool {
+    if s == "" || !js_alpha(js_ch(s, 0)) {
+        return false;
+    }
+    let mut i: i64 = 1;
+    while i < len(s) {
+        if !js_alpha(js_ch(s, i)) && !js_digit(js_ch(s, i)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn js_num(v: f64) -> string {
+    return "N:" + format_f64(v);
+}
+
+fn js_str(v: string) -> string {
+    return "S:" + v;
+}
+
+fn js_bool(v: bool) -> string {
+    if v {
+        return "B:1";
+    }
+    return "B:0";
+}
+
+fn js_null() -> string {
+    return "U:null";
+}
+
+fn js_undefined() -> string {
+    return "U:undefined";
+}
+
+fn js_error(message: string) -> string {
+    return "E:" + message;
+}
+
+fn js_is_error(v: string) -> bool {
+    return str_starts_with(v, "E:");
+}
+
+fn js_error_text(v: string) -> string {
+    if js_is_error(v) {
+        return str_slice(v, 2, len(v));
+    }
+    return js_text(v);
+}
+
+fn js_tag(v: string) -> string {
+    return str_slice(v, 0, 2);
+}
+
+fn js_payload(v: string) -> string {
+    return str_slice(v, 2, len(v));
+}
+
+fn js_text(v: string) -> string {
+    let mut tag: string = js_tag(v);
+    if tag == "S:" || tag == "N:" || tag == "U:" {
+        return js_payload(v);
+    }
+    if tag == "B:" {
+        if js_payload(v) == "1" {
+            return "true";
+        }
+        return "false";
+    }
+    if tag == "E:" {
+        return js_payload(v);
+    }
+    return v;
+}
+
+fn js_nan() -> f64 {
+    return str_to_f64("NaN");
+}
+
+fn js_number_value(v: string) -> f64 {
+    let mut tag: string = js_tag(v);
+    if tag == "N:" {
+        return str_to_f64(js_payload(v));
+    }
+    if tag == "S:" {
+        let mut text: string = str_trim(js_payload(v));
+        if text == "" {
+            return 0.0;
+        }
+        return str_to_f64(text);
+    }
+    if tag == "B:" {
+        if js_payload(v) == "1" {
+            return 1.0;
+        }
+        return 0.0;
+    }
+    if tag == "U:" && js_payload(v) == "null" {
+        return 0.0;
+    }
+    return js_nan();
+}
+
+fn js_truth(v: string) -> bool {
+    let mut tag: string = js_tag(v);
+    if tag == "S:" {
+        return len(js_payload(v)) > 0;
+    }
+    if tag == "B:" {
+        return js_payload(v) == "1";
+    }
+    if tag == "N:" {
+        let mut n: f64 = str_to_f64(js_payload(v));
+        if n != n {
+            return false;
+        }
+        return n != 0.0;
+    }
+    if tag == "U:" {
+        return false;
+    }
+    return false;
+}
+
+fn js_equal(a: string, b: string) -> bool {
+    let mut at: string = js_tag(a);
+    let mut bt: string = js_tag(b);
+    if at == "N:" && bt == "N:" {
+        let mut av: f64 = js_number_value(a);
+        let mut bv: f64 = js_number_value(b);
+        if av != av || bv != bv {
+            return false;
+        }
+        return av == bv;
+    }
+    if at == "S:" && bt == "S:" {
+        return js_payload(a) == js_payload(b);
+    }
+    if at == "B:" && bt == "B:" {
+        return js_payload(a) == js_payload(b);
+    }
+    if at == "U:" && bt == "U:" {
+        // Loose equality (the only equality operator in this subset) treats
+        // null and undefined as equal, as JavaScript does.
+        return true;
+    }
+    // JavaScript's == coerces primitive values.  The subset supports the
+    // useful number/string and number/boolean cases; other pairs are unequal.
+    if (at == "N:" || at == "S:" || at == "B:")
+        && (bt == "N:" || bt == "S:" || bt == "B:") {
+        let mut av: f64 = js_number_value(a);
+        let mut bv: f64 = js_number_value(b);
+        if av != av || bv != bv {
+            return false;
+        }
+        return av == bv;
+    }
+    return false;
+}
+
+fn js_compare(a: string, b: string, op: string) -> bool {
+    if js_tag(a) == "S:" && js_tag(b) == "S:" {
+        // Mathlog deliberately has no lexicographic ordering operator.  The
+        // subset reports string ordering as false rather than silently using
+        // a different language's comparison semantics.
+        return false;
+    }
+    let mut av: f64 = js_number_value(a);
+    let mut bv: f64 = js_number_value(b);
+    if av != av || bv != bv {
+        return false;
+    }
+    if op == "<" {
+        return av < bv;
+    }
+    if op == "<=" {
+        return av <= bv;
+    }
+    if op == ">" {
+        return av > bv;
+    }
+    return av >= bv;
+}
+
+// Escape environment values so arbitrary strings (including HTML and JS) can
+// be stored without confusing the record delimiters.
+fn js_escape(s: string) -> string {
+    let mut out: string = "";
+    let mut i: i64 = 0;
+    while i < len(s) {
+        let mut c: string = js_ch(s, i);
+        if c == "\\" {
+            out = out + "\\\\";
+        } else if c == ";" {
+            out = out + "\\;";
+        } else if c == "=" {
+            out = out + "\\=";
+        } else if c == "\n" {
+            out = out + "\\n";
+        } else if c == "\r" {
+            out = out + "\\r";
+        } else if c == "\t" {
+            out = out + "\\t";
+        } else if c == "\0" {
+            out = out + "\\0";
+        } else {
+            out = out + c;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn js_unescape(s: string) -> string {
+    let mut out: string = "";
+    let mut i: i64 = 0;
+    while i < len(s) {
+        let mut c: string = js_ch(s, i);
+        if c == "\\" && i + 1 < len(s) {
+            let mut n: string = js_ch(s, i + 1);
+            if n == "n" {
+                out = out + "\n";
+            } else if n == "r" {
+                out = out + "\r";
+            } else if n == "t" {
+                out = out + "\t";
+            } else if n == "0" {
+                out = out + "\0";
+            } else {
+                out = out + n;
+            }
+            i = i + 2;
+        } else {
+            out = out + c;
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+fn js_find_unescaped(s: string, needle: string, start: i64) -> i64 {
+    let mut i: i64 = start;
+    while i < len(s) {
+        let mut c: string = js_ch(s, i);
+        if c == "\\" {
+            i = i + 2;
+            continue;
+        }
+        if c == needle {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn js_env_find(env: string, name: string) -> i64 {
+    let mut p: i64 = 0;
+    let mut found: i64 = -1;
+    while p < len(env) {
+        let mut eq: i64 = js_find_unescaped(env, "=", p);
+        if eq < 0 {
+            break;
+        }
+        let mut semi: i64 = js_find_unescaped(env, ";", eq + 1);
+        if semi < 0 {
+            break;
+        }
+        if str_slice(env, p, eq) == name {
+            found = p;
+        }
+        p = semi + 1;
+    }
+    return found;
+}
+
+fn js_env_get(env: string, name: string) -> string {
+    let mut start: i64 = js_env_find(env, name);
+    if start < 0 {
+        return js_error("undefined variable: " + name);
+    }
+    let mut eq: i64 = js_find_unescaped(env, "=", start);
+    let mut semi: i64 = js_find_unescaped(env, ";", eq + 1);
+    if eq < 0 || semi < 0 {
+        return js_error("malformed environment");
+    }
+    return js_unescape(str_slice(env, eq + 1, semi));
+}
+
+fn js_env_set(env: string, name: string, value: string) -> string {
+    return env + name + "=" + js_escape(value) + ";";
+}
+
+fn js_env_has(env: string, name: string) -> bool {
+    return js_env_find(env, name) >= 0;
+}
+
+fn js_unquote(s: string) -> string {
+    let mut out: string = "";
+    let mut i: i64 = 1;
+    let mut end: i64 = len(s) - 1;
+    while i < end {
+        let mut c: string = js_ch(s, i);
+        if c == "\\" && i + 1 < end {
+            let mut n: string = js_ch(s, i + 1);
+            if n == "n" {
+                out = out + "\n";
+            } else if n == "r" {
+                out = out + "\r";
+            } else if n == "t" {
+                out = out + "\t";
+            } else if n == "0" {
+                out = out + "\0";
+            } else {
+                out = out + n;
+            }
+            i = i + 2;
+        } else {
+            out = out + c;
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+fn js_string_literal(s: string) -> bool {
+    if len(s) < 2 {
+        return false;
+    }
+    let mut quote: string = js_ch(s, 0);
+    if quote != "\"" && quote != "'" {
+        return false;
+    }
+    let mut i: i64 = 1;
+    while i < len(s) {
+        let mut c: string = js_ch(s, i);
+        if c == "\\" {
+            i = i + 2;
+            continue;
+        }
+        if c == quote {
+            return i == len(s) - 1;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn js_number_literal(s: string) -> bool {
+    if s == "" {
+        return false;
+    }
+    let mut i: i64 = 0;
+    let mut digits: i64 = 0;
+    let mut dots: i64 = 0;
+    while i < len(s) {
+        let mut c: string = js_ch(s, i);
+        if js_digit(c) {
+            digits = digits + 1;
+            i = i + 1;
+        } else if c == "." && dots == 0 {
+            dots = dots + 1;
+            i = i + 1;
+        } else {
+            break;
+        }
+    }
+    if digits == 0 || i != len(s) {
+        return false;
+    }
+    return true;
+}
+
+fn js_outer_parens(s: string) -> bool {
+    if len(s) < 2 || js_ch(s, 0) != "(" || js_ch(s, len(s) - 1) != ")" {
+        return false;
+    }
+    let mut quote: string = "";
+    let mut depth: i64 = 0;
+    let mut i: i64 = 0;
+    while i < len(s) {
+        let mut c: string = js_ch(s, i);
+        if quote != "" {
+            if c == "\\" {
+                i = i + 2;
+                continue;
+            }
+            if c == quote {
+                quote = "";
+            }
+        } else if c == "\"" || c == "'" {
+            quote = c;
+        } else if c == "(" {
+            depth = depth + 1;
+        } else if c == ")" {
+            depth = depth - 1;
+            if depth == 0 && i < len(s) - 1 {
+                return false;
+            }
+        }
+        i = i + 1;
+    }
+    return depth == 0;
+}
+
+fn js_strip_parens(s: string) -> string {
+    let mut e: string = str_trim(s);
+    if js_outer_parens(e) {
+        return str_trim(str_slice(e, 1, len(e) - 1));
+    }
+    return e;
+}
+
+fn js_previous_nonspace(s: string, p: i64) -> string {
+    let mut i: i64 = p - 1;
+    while i >= 0 && js_space(js_ch(s, i)) {
+        i = i - 1;
+    }
+    return js_ch(s, i);
+}
+
+fn js_unary(s: string, p: i64) -> bool {
+    let mut c: string = js_previous_nonspace(s, p);
+    if c == "" {
+        return true;
+    }
+    return str_contains("([{,=+-*/%!<>&|", c);
+}
+
+// Find the rightmost top-level occurrence of one operator.  Rightmost
+// splitting gives left associativity (a-b-c = (a-b)-c).
+fn js_find_op(s: string, op: string, unary: bool) -> i64 {
+    let mut quote: string = "";
+    let mut depth: i64 = 0;
+    let mut found: i64 = -1;
+    let mut i: i64 = 0;
+    let mut oplen: i64 = len(op);
+    while i < len(s) {
+        let mut c: string = js_ch(s, i);
+        if quote != "" {
+            if c == "\\" {
+                i = i + 2;
+                continue;
+            }
+            if c == quote {
+                quote = "";
+            }
+        } else if c == "\"" || c == "'" {
+            quote = c;
+        } else if c == "(" || c == "[" || c == "{" {
+            depth = depth + 1;
+        } else if c == ")" || c == "]" || c == "}" {
+            depth = depth - 1;
+        } else if depth == 0 && i + oplen <= len(s) && str_slice(s, i, i + oplen) == op {
+            let mut before_ok: bool = true;
+            let mut after_ok: bool = true;
+            if op == ">" || op == "<" {
+                if js_ch(s, i + oplen) == "=" {
+                    after_ok = false;
+                }
+            }
+            if op == "=" || op == "!" {
+                if js_ch(s, i + oplen) == "=" {
+                    after_ok = false;
+                }
+            }
+            if unary && js_unary(s, i) {
+                before_ok = false;
+            }
+            if before_ok && after_ok {
+                found = i;
+            }
+            i = i + oplen;
+            continue;
+        }
+        i = i + 1;
+    }
+    return found;
+}
+
+fn js_find_char(s: string, needle: string, start: i64) -> i64 {
+    let mut i: i64 = start;
+    while i < len(s) {
+        if js_ch(s, i) == needle {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn js_matching(s: string, start: i64, open: string, close: string) -> i64 {
+    let mut quote: string = "";
+    let mut depth: i64 = 0;
+    let mut i: i64 = start;
+    while i < len(s) {
+        let mut c: string = js_ch(s, i);
+        if quote != "" {
+            if c == "\\" {
+                i = i + 2;
+                continue;
+            }
+            if c == quote {
+                quote = "";
+            }
+        } else if c == "\"" || c == "'" {
+            quote = c;
+        } else if c == open {
+            depth = depth + 1;
+        } else if c == close {
+            depth = depth - 1;
+            if depth == 0 {
+                return i;
+            }
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn js_arg_count(s: string) -> i64 {
+    if str_trim(s) == "" {
+        return 0;
+    }
+    let mut quote: string = "";
+    let mut depth: i64 = 0;
+    let mut count: i64 = 1;
+    let mut i: i64 = 0;
+    while i < len(s) {
+        let mut c: string = js_ch(s, i);
+        if quote != "" {
+            if c == "\\" {
+                i = i + 2;
+                continue;
+            }
+            if c == quote {
+                quote = "";
+            }
+        } else if c == "\"" || c == "'" {
+            quote = c;
+        } else if c == "(" || c == "[" || c == "{" {
+            depth = depth + 1;
+        } else if c == ")" || c == "]" || c == "}" {
+            depth = depth - 1;
+        } else if c == "," && depth == 0 {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return count;
+}
+
+fn js_arg_at(s: string, wanted: i64) -> string {
+    let mut quote: string = "";
+    let mut depth: i64 = 0;
+    let mut index: i64 = 0;
+    let mut start: i64 = 0;
+    let mut i: i64 = 0;
+    while i <= len(s) {
+        let mut c: string = js_ch(s, i);
+        if quote != "" {
+            if c == "\\" {
+                i = i + 2;
+                continue;
+            }
+            if c == quote {
+                quote = "";
+            }
+        } else if c == "\"" || c == "'" {
+            quote = c;
+        } else if c == "(" || c == "[" || c == "{" {
+            depth = depth + 1;
+        } else if c == ")" || c == "]" || c == "}" {
+            depth = depth - 1;
+        } else if (c == "," && depth == 0) || i == len(s) {
+            if index == wanted {
+                return str_trim(str_slice(s, start, i));
+            }
+            index = index + 1;
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn js_eval(source: string, program: string, env: string) -> string {
+    let mut e: string = js_strip_parens(source);
+    if e == "" {
+        return js_error("empty expression");
+    }
+    if js_string_literal(e) {
+        return js_str(js_unquote(e));
+    }
+    if e == "true" {
+        return js_bool(true);
+    }
+    if e == "false" {
+        return js_bool(false);
+    }
+    if e == "null" {
+        return js_null();
+    }
+    if e == "undefined" {
+        return js_undefined();
+    }
+    if js_number_literal(e) {
+        return js_num(str_to_f64(e));
+    }
+
+    // Lowest precedence first.  Each scanner ignores nested expressions and
+    // quoted strings, so this is a small precedence parser rather than eval().
+    let mut op: string = "";
+    if js_find_op(e, "||", false) >= 0 {
+        op = "||";
+    } else if js_find_op(e, "&&", false) >= 0 {
+        op = "&&";
+    }
+    if op != "" {
+        let mut at: i64 = js_find_op(e, op, false);
+        let mut a: string = js_eval(str_slice(e, 0, at), program, env);
+        if js_is_error(a) {
+            return a;
+        }
+        if op == "||" && js_truth(a) {
+            return a;
+        }
+        if op == "&&" && !js_truth(a) {
+            return a;
+        }
+        let mut b: string = js_eval(str_slice(e, at + 2, len(e)), program, env);
+        if js_is_error(b) {
+            return b;
+        }
+        return b;
+    }
+
+    let mut equality_at: i64 = js_find_op(e, "==", false);
+    let mut equality_op: string = "==";
+    let mut ne_at: i64 = js_find_op(e, "!=", false);
+    if ne_at > equality_at {
+        equality_at = ne_at;
+        equality_op = "!=";
+    }
+    if equality_at >= 0 {
+        let mut a: string = js_eval(str_slice(e, 0, equality_at), program, env);
+        if js_is_error(a) {
+            return a;
+        }
+        let mut b: string = js_eval(str_slice(e, equality_at + 2, len(e)), program, env);
+        if js_is_error(b) {
+            return b;
+        }
+        let mut same: bool = js_equal(a, b);
+        if equality_op == "!=" {
+            same = !same;
+        }
+        return js_bool(same);
+    }
+
+    let mut rel_at: i64 = js_find_op(e, "<=", false);
+    let mut rel_op: string = "<=";
+    let mut at2: i64 = js_find_op(e, ">=", false);
+    if at2 > rel_at {
+        rel_at = at2;
+        rel_op = ">=";
+    }
+    at2 = js_find_op(e, "<", false);
+    if at2 > rel_at {
+        rel_at = at2;
+        rel_op = "<";
+    }
+    at2 = js_find_op(e, ">", false);
+    if at2 > rel_at {
+        rel_at = at2;
+        rel_op = ">";
+    }
+    if rel_at >= 0 {
+        let mut a: string = js_eval(str_slice(e, 0, rel_at), program, env);
+        if js_is_error(a) {
+            return a;
+        }
+        let mut b: string = js_eval(str_slice(e, rel_at + len(rel_op), len(e)), program, env);
+        if js_is_error(b) {
+            return b;
+        }
+        if js_tag(a) == "S:" && js_tag(b) == "S:" {
+            return js_error("string ordering is not supported in this subset");
+        }
+        return js_bool(js_compare(a, b, rel_op));
+    }
+
+    let mut add_at: i64 = js_find_op(e, "+", true);
+    let mut add_op: string = "+";
+    let mut sub_at: i64 = js_find_op(e, "-", true);
+    if sub_at > add_at {
+        add_at = sub_at;
+        add_op = "-";
+    }
+    if add_at >= 0 {
+        let mut a: string = js_eval(str_slice(e, 0, add_at), program, env);
+        if js_is_error(a) {
+            return a;
+        }
+        let mut b: string = js_eval(str_slice(e, add_at + 1, len(e)), program, env);
+        if js_is_error(b) {
+            return b;
+        }
+        if add_op == "+" && (js_tag(a) == "S:" || js_tag(b) == "S:") {
+            return js_str(js_text(a) + js_text(b));
+        }
+        if add_op == "+" {
+            return js_num(js_number_value(a) + js_number_value(b));
+        }
+        return js_num(js_number_value(a) - js_number_value(b));
+    }
+
+    let mut mul_at: i64 = js_find_op(e, "*", false);
+    let mut mul_op: string = "*";
+    let mut div_at: i64 = js_find_op(e, "/", false);
+    if div_at > mul_at {
+        mul_at = div_at;
+        mul_op = "/";
+    }
+    let mut mod_at: i64 = js_find_op(e, "%", false);
+    if mod_at > mul_at {
+        mul_at = mod_at;
+        mul_op = "%";
+    }
+    if mul_at >= 0 {
+        let mut a: string = js_eval(str_slice(e, 0, mul_at), program, env);
+        if js_is_error(a) {
+            return a;
+        }
+        let mut b: string = js_eval(str_slice(e, mul_at + 1, len(e)), program, env);
+        if js_is_error(b) {
+            return b;
+        }
+        let mut av: f64 = js_number_value(a);
+        let mut bv: f64 = js_number_value(b);
+        if mul_op == "*" {
+            return js_num(av * bv);
+        }
+        if bv == 0.0 {
+            return js_error("division by zero");
+        }
+        if mul_op == "/" {
+            return js_num(av / bv);
+        }
+        return js_num(av % bv);
+    }
+
+    if js_ch(e, 0) == "-" || js_ch(e, 0) == "+" || js_ch(e, 0) == "!" {
+        let mut uv: string = js_eval(str_slice(e, 1, len(e)), program, env);
+        if js_is_error(uv) {
+            return uv;
+        }
+        if js_ch(e, 0) == "!" {
+            return js_bool(!js_truth(uv));
+        }
+        if js_ch(e, 0) == "-" {
+            return js_num(0.0 - js_number_value(uv));
+        }
+        return js_num(js_number_value(uv));
+    }
+
+    if js_ident(e) {
+        return js_env_get(env, e);
+    }
+
+    // DOM reads are expressions too: document.getElementById("id").textContent
+    // and .value are the only property reads in this subset.
+    if str_starts_with(e, "document.getElementById(") {
+        let mut open: i64 = len("document.getElementById");
+        let mut close: i64 = js_matching(e, open, "(", ")");
+        if close >= 0 {
+            let mut idv: string = js_eval(str_slice(e, open + 1, close), program, env);
+            if js_is_error(idv) {
+                return idv;
+            }
+            if js_tag(idv) != "S:" {
+                return js_error("DOM id must be a string");
+            }
+            let mut rest: string = str_trim(str_slice(e, close + 1, len(e)));
+            if rest == ".textContent" {
+                return js_str(dom_get_text(js_payload(idv)));
+            }
+            if rest == ".value" {
+                return js_str(dom_get_value(js_payload(idv)));
+            }
+        }
+    }
+
+    let mut open: i64 = js_find_char(e, "(", 0);
+    if open > 0 && js_ch(e, len(e) - 1) == ")" {
+        let mut name: string = str_trim(str_slice(e, 0, open));
+        if js_ident(name) {
+            let mut close: i64 = js_matching(e, open, "(", ")");
+            if close == len(e) - 1 {
+                let mut args: string = str_slice(e, open + 1, close);
+                if name == "String" {
+                    if js_arg_count(args) == 0 {
+                        return js_str("");
+                    }
+                    let mut sv: string = js_eval(js_arg_at(args, 0), program, env);
+                    if js_is_error(sv) {
+                        return sv;
+                    }
+                    return js_str(js_text(sv));
+                }
+                if name == "Number" {
+                    if js_arg_count(args) == 0 {
+                        return js_num(0.0);
+                    }
+                    let mut nv: string = js_eval(js_arg_at(args, 0), program, env);
+                    if js_is_error(nv) {
+                        return nv;
+                    }
+                    return js_num(js_number_value(nv));
+                }
+                if name == "Boolean" {
+                    if js_arg_count(args) == 0 {
+                        return js_bool(false);
+                    }
+                    let mut bv: string = js_eval(js_arg_at(args, 0), program, env);
+                    if js_is_error(bv) {
+                        return bv;
+                    }
+                    return js_bool(js_truth(bv));
+                }
+                if name == "alert" {
+                    if js_arg_count(args) > 0 {
+                        let mut av: string = js_eval(js_arg_at(args, 0), program, env);
+                        if js_is_error(av) {
+                            return av;
+                        }
+                        dom_alert(js_text(av));
+                    }
+                    return js_undefined();
+                }
+                return js_call_user(name, args, program, env);
+            }
+        }
+    }
+    return js_error("unsupported expression: " + e);
+}
+
+fn js_env_remove(env: string, name: string) -> string {
+    let mut out: string = "";
+    let mut p: i64 = 0;
+    while p < len(env) {
+        let mut eq: i64 = js_find_unescaped(env, "=", p);
+        if eq < 0 {
+            break;
+        }
+        let mut semi: i64 = js_find_unescaped(env, ";", eq + 1);
+        if semi < 0 {
+            break;
+        }
+        if str_slice(env, p, eq) != name {
+            out = out + str_slice(env, p, semi + 1);
+        }
+        p = semi + 1;
+    }
+    return out;
+}
+
+fn js_fn_decl(program: string, wanted: string) -> string {
+    let mut p: i64 = 0;
+    while p < len(program) {
+        let mut rest: string = str_slice(program, p, len(program));
+        let mut rel: i64 = str_find(rest, "function");
+        if rel < 0 {
+            return "";
+        }
+        let mut start: i64 = p + rel;
+        let mut q: i64 = js_skip(program, start + 8);
+        let mut open: i64 = js_find_char(program, "(", q);
+        if open < 0 {
+            return "";
+        }
+        let mut name: string = str_trim(str_slice(program, q, open));
+        if name == wanted {
+            let mut close: i64 = js_matching(program, open, "(", ")");
+            if close < 0 {
+                return "";
+            }
+            let mut brace: i64 = js_skip(program, close + 1);
+            if js_ch(program, brace) != "{" {
+                return "";
+            }
+            let mut finish: i64 = js_matching(program, brace, "{", "}");
+            if finish < 0 {
+                return "";
+            }
+            return str_slice(program, start, finish + 1);
+        }
+        p = start + 8;
+    }
+    return "";
+}
+
+fn js_fn_params(decl: string) -> string {
+    let mut open: i64 = js_find_char(decl, "(", 0);
+    if open < 0 {
+        return "";
+    }
+    let mut close: i64 = js_matching(decl, open, "(", ")");
+    if close < 0 {
+        return "";
+    }
+    return str_slice(decl, open + 1, close);
+}
+
+fn js_fn_body(decl: string) -> string {
+    let mut open: i64 = js_find_char(decl, "{", 0);
+    if open < 0 {
+        return "";
+    }
+    let mut close: i64 = js_matching(decl, open, "{", "}");
+    if close < 0 {
+        return "";
+    }
+    return str_slice(decl, open + 1, close);
+}
+
+fn js_statement_end(s: string, start: i64) -> i64 {
+    let mut quote: string = "";
+    let mut paren: i64 = 0;
+    let mut bracket: i64 = 0;
+    let mut brace: i64 = 0;
+    let mut first: i64 = js_skip(s, start);
+    let mut function_stmt: bool = str_starts_with(str_slice(s, first, len(s)), "function ");
+    let mut i: i64 = start;
+    while i < len(s) {
+        let mut c: string = js_ch(s, i);
+        if quote != "" {
+            if c == "\\" {
+                i = i + 2;
+                continue;
+            }
+            if c == quote {
+                quote = "";
+            }
+        } else if c == "\"" || c == "'" {
+            quote = c;
+        } else if c == "(" {
+            paren = paren + 1;
+        } else if c == ")" {
+            paren = paren - 1;
+        } else if c == "[" {
+            bracket = bracket + 1;
+        } else if c == "]" {
+            bracket = bracket - 1;
+        } else if c == "{" {
+            brace = brace + 1;
+        } else if c == "}" {
+            brace = brace - 1;
+            if function_stmt && brace == 0 && paren == 0 && bracket == 0 {
+                return i;
+            }
+        } else if c == ";" && paren == 0 && bracket == 0 && brace == 0 {
+            return i;
+        }
+        i = i + 1;
+    }
+    return len(s);
+}
+
+fn js_find_assign(s: string) -> i64 {
+    let mut quote: string = "";
+    let mut depth: i64 = 0;
+    let mut i: i64 = 0;
+    while i < len(s) {
+        let mut c: string = js_ch(s, i);
+        if quote != "" {
+            if c == "\\" {
+                i = i + 2;
+                continue;
+            }
+            if c == quote {
+                quote = "";
+            }
+        } else if c == "\"" || c == "'" {
+            quote = c;
+        } else if c == "(" || c == "[" || c == "{" {
+            depth = depth + 1;
+        } else if c == ")" || c == "]" || c == "}" {
+            depth = depth - 1;
+        } else if c == "=" && depth == 0 && i + 1 <= len(s) {
+            let mut previous: string = js_ch(s, i - 1);
+            let mut next: string = js_ch(s, i + 1);
+            if next != "=" && previous != "!" && previous != "<" && previous != ">" {
+                return i;
+            }
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn js_exec_statement(statement: string, program: string, env: string) -> string {
+    let mut s: string = str_trim(statement);
+    if s == "" || str_starts_with(s, "function ") {
+        return env;
+    }
+    if s == "return" || str_starts_with(s, "return ") || str_starts_with(s, "return\t") || str_starts_with(s, "return\n") {
+        let mut rest: string = str_trim(str_slice(s, 6, len(s)));
+        if rest == "" {
+            return js_env_set(env, "__return", js_undefined());
+        }
+        let mut value: string = js_eval(rest, program, env);
+        if js_is_error(value) {
+            return value;
+        }
+        return js_env_set(env, "__return", value);
+    }
+
+    let mut prefix: i64 = 0;
+    if str_starts_with(s, "var ") || str_starts_with(s, "let ") {
+        prefix = 4;
+    } else if str_starts_with(s, "const ") {
+        prefix = 6;
+    }
+    if prefix > 0 {
+        let mut rest: string = str_trim(str_slice(s, prefix, len(s)));
+        let mut eq: i64 = js_find_assign(rest);
+        if eq < 0 {
+            let mut declared: string = str_trim(rest);
+            if js_ident(declared) {
+                return js_env_set(env, declared, js_undefined());
+            }
+            return js_error("expected variable assignment");
+        }
+        let mut name: string = str_trim(str_slice(rest, 0, eq));
+        if !js_ident(name) {
+            return js_error("invalid variable name: " + name);
+        }
+        let mut value: string = js_eval(str_slice(rest, eq + 1, len(rest)), program, env);
+        if js_is_error(value) {
+            return value;
+        }
+        return js_env_set(env, name, value);
+    }
+
+    if str_starts_with(s, "document.getElementById(") {
+        let mut open: i64 = len("document.getElementById");
+        let mut close: i64 = js_matching(s, open, "(", ")");
+        if close < 0 {
+            return js_error("invalid DOM statement");
+        }
+        let mut idv: string = js_eval(str_slice(s, open + 1, close), program, env);
+        if js_is_error(idv) {
+            return idv;
+        }
+        if js_tag(idv) != "S:" {
+            return js_error("DOM id must be a string");
+        }
+        let mut id: string = js_payload(idv);
+        let mut rest: string = str_trim(str_slice(s, close + 1, len(s)));
+
+        if str_starts_with(rest, ".addEventListener(") {
+            let mut event_open: i64 = len(".addEventListener");
+            let mut event_close: i64 = js_matching(rest, event_open, "(", ")");
+            if event_close < 0 || event_close != len(rest) - 1 {
+                return js_error("invalid addEventListener statement");
+            }
+            let mut args: string = str_slice(rest, event_open + 1, event_close);
+            if js_arg_count(args) != 2 {
+                return js_error("addEventListener expects event and function");
+            }
+            let mut event_value: string = js_eval(js_arg_at(args, 0), program, env);
+            if js_is_error(event_value) || js_tag(event_value) != "S:" {
+                return js_error("event name must be a string");
+            }
+            let mut handler: string = js_arg_at(args, 1);
+            if handler == "" {
+                return js_error("missing event handler");
+            }
+            let mut key: string = "__event:" + id + ":" + js_payload(event_value);
+            return js_env_set(env, key, js_str(handler));
+        }
+
+        let mut eq: i64 = js_find_assign(rest);
+        if eq < 0 {
+            return js_error("expected DOM assignment");
+        }
+        let mut property: string = str_trim(str_slice(rest, 0, eq));
+        let mut value: string = js_eval(str_slice(rest, eq + 1, len(rest)), program, env);
+        if js_is_error(value) {
+            return value;
+        }
+        if property == ".textContent" {
+            dom_set_text(id, js_text(value));
+            return env;
+        }
+        if property == ".value" {
+            dom_set_value(id, js_text(value));
+            return env;
+        }
+        if property == ".innerHTML" {
+            dom_set_inner_html(id, js_text(value));
+            return env;
+        }
+        return js_error("unsupported DOM property: " + property);
+    }
+
+    let mut eq: i64 = js_find_assign(s);
+    if eq >= 0 {
+        let mut name: string = str_trim(str_slice(s, 0, eq));
+        if js_ident(name) {
+            let mut value: string = js_eval(str_slice(s, eq + 1, len(s)), program, env);
+            if js_is_error(value) {
+                return value;
+            }
+            return js_env_set(env, name, value);
+        }
+    }
+
+    // A plain call is a valid statement (alert, user functions, conversions).
+    let mut result: string = js_eval(s, program, env);
+    if js_is_error(result) {
+        return result;
+    }
+    return env;
+}
+
+fn js_exec(program: string, env: string) -> string {
+    let mut current: string = js_env_remove(env, "__return");
+    let mut p: i64 = 0;
+    while p < len(program) {
+        let mut end: i64 = js_statement_end(program, p);
+        let mut statement: string = str_trim(str_slice(program, p, end));
+        if end >= len(program) {
+            p = len(program);
+        } else {
+            p = end + 1;
+        }
+        if statement == "" {
+            continue;
+        }
+        let mut result: string = js_exec_statement(statement, program, current);
+        if js_is_error(result) {
+            return result;
+        }
+        current = result;
+        if js_env_has(current, "__return") {
+            return current;
+        }
+    }
+    return current;
+}
+
+fn js_call_user(name: string, args: string, program: string, env: string) -> string {
+    let mut decl: string = js_fn_decl(program, name);
+    if decl == "" {
+        return js_error("undefined function: " + name);
+    }
+    let mut params: string = js_fn_params(decl);
+    let mut count: i64 = js_arg_count(params);
+    if count > 4 {
+        return js_error("functions support at most four parameters");
+    }
+    let mut argc: i64 = js_arg_count(args);
+    let mut local: string = env;
+    let mut i: i64 = 0;
+    while i < count {
+        let mut param: string = str_trim(js_arg_at(params, i));
+        if !js_ident(param) {
+            return js_error("invalid parameter: " + param);
+        }
+        let mut value: string = js_undefined();
+        if i < argc {
+            value = js_eval(js_arg_at(args, i), program, env);
+            if js_is_error(value) {
+                return value;
+            }
+        }
+        local = js_env_set(local, param, value);
+        i = i + 1;
+    }
+    let mut result: string = js_exec(js_fn_body(decl), local);
+    if js_is_error(result) {
+        return result;
+    }
+    if js_env_has(result, "__return") {
+        return js_env_get(result, "__return");
+    }
+    return js_undefined();
+}
+
+// Dispatch a registered click/input/submit handler.  The returned string is
+// the updated Mathlog environment, or an E: error value.  Event objects and
+// arbitrary DOM APIs are intentionally outside this subset.
+fn js_dispatch(id: string, event: string, program: string, env: string) -> string {
+    let mut key: string = "__event:" + id + ":" + event;
+    if !js_env_has(env, key) {
+        return env;
+    }
+    let mut handler_value: string = js_env_get(env, key);
+    if js_is_error(handler_value) {
+        return handler_value;
+    }
+    let mut handler: string = js_payload(handler_value);
+    if js_tag(handler_value) != "S:" {
+        return js_error("invalid event handler");
+    }
+    handler = str_trim(handler);
+
+    let mut decl: string = handler;
+    if !str_starts_with(handler, "function") {
+        if !js_ident(handler) {
+            return js_error("invalid event handler");
+        }
+        decl = js_fn_decl(program, handler);
+        if decl == "" {
+            return js_error("undefined event handler: " + handler);
+        }
+    }
+    let mut params: string = js_fn_params(decl);
+    let mut count: i64 = js_arg_count(params);
+    if count > 4 {
+        return js_error("event handlers support at most four parameters");
+    }
+    let mut local: string = env;
+    let mut i: i64 = 0;
+    while i < count {
+        let mut param: string = str_trim(js_arg_at(params, i));
+        if !js_ident(param) {
+            return js_error("invalid event parameter: " + param);
+        }
+        local = js_env_set(local, param, js_undefined());
+        i = i + 1;
+    }
+    let mut result: string = js_exec(js_fn_body(decl), local);
+    if js_is_error(result) {
+        return result;
+    }
+    // A return in an event handler just ends that handler; it is not a
+    // JavaScript value returned to the browser UI.
+    return js_env_remove(result, "__return");
+}

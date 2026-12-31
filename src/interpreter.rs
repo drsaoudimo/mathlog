@@ -724,6 +724,26 @@ impl Interpreter {
                 let minutes = arg_f64(&values, 0, *span)?;
                 Ok(Value::String(format_hm_minutes(minutes)))
             }
+            "format_f64" => {
+                if values.len() != 1 {
+                    return Err(MathlogError::at(
+                        "'format_f64' expects exactly one argument",
+                        *span,
+                    ));
+                }
+                let number = arg_f64(&values, 0, *span)?;
+                Ok(Value::String(crate::host::ml_format_f64(number)))
+            }
+            "str_to_f64" => {
+                if values.len() != 1 {
+                    return Err(MathlogError::at(
+                        "'str_to_f64' expects exactly one argument",
+                        *span,
+                    ));
+                }
+                let text = arg_string(&values, 0, *span)?;
+                Ok(Value::F64(crate::host::ml_str_to_f64(&text)))
+            }
             "char_at" => {
                 if values.len() != 2 {
                     return Err(MathlogError::at(
@@ -856,6 +876,72 @@ impl Interpreter {
                     }
                 }
                 Ok(Value::String(parts.join(&separator)))
+            }
+            "dom_set_html" => {
+                if values.len() != 1 {
+                    return Err(MathlogError::at("'dom_set_html' expects one argument", *span));
+                }
+                let html = arg_string(&values, 0, *span)?;
+                Ok(Value::I64(crate::host::ml_dom_set_html(&html)))
+            }
+            "dom_set_text" | "dom_set_inner_html" => {
+                if values.len() != 2 {
+                    return Err(MathlogError::at(
+                        format!("'{name}' expects two arguments"),
+                        *span,
+                    ));
+                }
+                let id = arg_string(&values, 0, *span)?;
+                let text = arg_string(&values, 1, *span)?;
+                if name == "dom_set_inner_html" {
+                    Ok(Value::I64(crate::host::ml_dom_set_inner_html(&id, &text)))
+                } else {
+                    Ok(Value::I64(crate::host::ml_dom_set_text(&id, &text)))
+                }
+            }
+            "dom_get_text" | "dom_get_value" => {
+                if values.len() != 1 {
+                    return Err(MathlogError::at(
+                        format!("'{name}' expects one argument"),
+                        *span,
+                    ));
+                }
+                let id = arg_string(&values, 0, *span)?;
+                if name == "dom_get_value" {
+                    Ok(Value::String(crate::host::ml_dom_get_value(&id)))
+                } else {
+                    Ok(Value::String(crate::host::ml_dom_get_text(&id)))
+                }
+            }
+            "dom_set_value" => {
+                if values.len() != 2 {
+                    return Err(MathlogError::at("'dom_set_value' expects two arguments", *span));
+                }
+                let id = arg_string(&values, 0, *span)?;
+                let value = arg_string(&values, 1, *span)?;
+                Ok(Value::I64(crate::host::ml_dom_set_value(&id, &value)))
+            }
+            "dom_alert" => {
+                if values.len() != 1 {
+                    return Err(MathlogError::at("'dom_alert' expects one argument", *span));
+                }
+                let text = arg_string(&values, 0, *span)?;
+                Ok(Value::I64(crate::host::ml_dom_alert(&text)))
+            }
+            "js_state_get" => {
+                if values.len() != 1 {
+                    return Err(MathlogError::at("'js_state_get' expects one argument", *span));
+                }
+                let key = arg_string(&values, 0, *span)?;
+                Ok(Value::String(crate::host::ml_js_state_get(&key)))
+            }
+            "js_state_set" => {
+                if values.len() != 2 {
+                    return Err(MathlogError::at("'js_state_set' expects two arguments", *span));
+                }
+                let key = arg_string(&values, 0, *span)?;
+                let value = arg_string(&values, 1, *span)?;
+                Ok(Value::I64(crate::host::ml_js_state_set(&key, &value)))
             }
             "args_count" => {
                 if !values.is_empty() {
