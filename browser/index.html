@@ -176,7 +176,10 @@ document.getElementById("output").textContent = message;</textarea>
       <summary>Supported subset</summary>
       <pre>var / let / const (one per statement)
 assignment, function name(a,b) { return expr; }
+// and /* */ comments (not inside strings)
 numbers, strings, booleans, null, undefined
+if (condition) { ... } else { ... }
+while (condition) { ... } (10,000-iteration limit)
 + - * / % comparisons, && || !, parentheses
 String / Number / Boolean / alert
  document.getElementById(id).textContent
@@ -184,11 +187,11 @@ String / Number / Boolean / alert
  document.getElementById(id).innerHTML
  element.addEventListener("click", function() { ... })
 events: click, input, submit</pre>
-      <p>Comments, loops, full DOM APIs, modules, and general JavaScript are outside this subset.</p>
+      <p>For loops, break/continue, full DOM APIs, modules, and general JavaScript are outside this subset.</p>
     </details>
   </aside>
 </main>
-<footer>Mathlog → MIR → JavaScript · HTML/JS interpretation stays in <code>browser/mathlog_web.mlog</code> and <code>browser/js_subset.mlog</code>.</footer>
+<footer>Mathlog → MIR → JavaScript · HTML/JS interpretation stays in <code>browser/mathlog_web.mlog</code> and <code>browser/js_subset.mlog</code>. · Remote proxy requires the development-only <code>--allow-remote</code> flag.</footer>
 <noscript>This browser needs JavaScript to load the generated Mathlog runtime.</noscript>
 <script src="app.js"></script>
 <script>
@@ -231,6 +234,37 @@ events: click, input, submit</pre>
       return false;
     }
   }
+  function reportLoadError(error, proxied) {
+    var hint = "";
+    if (!error.httpStatus) {
+      hint = proxied ? " The preview proxy could not reach that URL." : " The site may require CORS or the remote proxy is disabled.";
+    }
+    showStatus("Load failed: " + error.message + hint, "error");
+  }
+  function requestPage(target, proxied) {
+    var request = proxied ? "/api/fetch?url=" + encodeURIComponent(target) : target;
+    return Promise.resolve().then(function () {
+      return fetch(request, { credentials: "omit" });
+    }).then(function (response) {
+      if (!response.ok) {
+        var httpError = new Error("HTTP " + response.status);
+        httpError.httpStatus = response.status;
+        throw httpError;
+      }
+      return response.text().then(function (html) {
+        var finalUrl = response.url || target;
+        if (proxied && response.headers && response.headers.get) {
+          var encoded = response.headers.get("X-Mathlog-Final-Url");
+          if (encoded) {
+            try { finalUrl = decodeURIComponent(encoded); } catch (_) { finalUrl = target; }
+          }
+        }
+        // Parsing, rendering, script extraction, and JSSubset execution stay
+        // in browser_open Mathlog after the Host returns HTML.
+        afterMathlogCall(browser_open(html, finalUrl), "Loaded " + finalUrl);
+      });
+    });
+  }
   function loadUrl(input) {
     var url = (input || "").trim();
     if (!url) return;
@@ -246,28 +280,22 @@ events: click, input, submit</pre>
     } else {
       target = "http://" + url;
     }
-    // A browser outside the sandbox cannot reach its own localhost.  Send
-    // loopback URLs through the same-origin preview proxy instead.
     var proxied = isLoopback(target);
-    var request = proxied ? "/api/fetch?url=" + encodeURIComponent(target) : target;
     showStatus("Loading " + target + " …");
-    // Parsing, rendering policy, script extraction, and JSSubset execution
-    // still happen in browser_open Mathlog after the Host returns HTML.
-    fetch(request, { credentials: "omit" }).then(function (response) {
-      if (!response.ok) throw new Error("HTTP " + response.status);
-      return response.text().then(function (html) {
-        var finalUrl = response.url || target;
-        if (proxied && response.headers && response.headers.get) {
-          var encoded = response.headers.get("X-Mathlog-Final-Url");
-          if (encoded) {
-            try { finalUrl = decodeURIComponent(encoded); } catch (_) { finalUrl = target; }
-          }
-        }
-        afterMathlogCall(browser_open(html, finalUrl), "Loaded " + finalUrl);
+    if (proxied) {
+      requestPage(target, true).catch(function (error) { reportLoadError(error, true); });
+      return;
+    }
+    requestPage(target, false).catch(function (error) {
+      // HTTP errors are real responses; only network/CORS failures need the
+      // same-origin remote-proxy fallback.
+      if (error.httpStatus) {
+        reportLoadError(error, false);
+        return;
+      }
+      requestPage(target, true).catch(function (proxyError) {
+        showStatus("Load failed: " + error.message + " Remote proxy: " + proxyError.message, "error");
       });
-    }).catch(function (error) {
-      var hint = proxied ? " The preview proxy could not reach that local URL." : " Remote pages must allow CORS.";
-      showStatus("Load failed: " + error.message + hint, "error");
     });
   }
   function dispatch(id, eventName) {

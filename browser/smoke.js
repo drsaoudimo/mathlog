@@ -85,7 +85,30 @@ call("browser_forward()");
 assert.strictEqual(call("browser_current_url()"), "https://example.test/second", "forward history failed");
 call("browser_reload()");
 
-const unsupported = raw('browser_run("while (true) { }")');
-assert(typeof unsupported === "string" && unsupported.startsWith("E:"), "unsupported JS was not rejected");
+// Exercise comments and the new control-flow statements through the same HTML
+// extraction and browser entry points used by the graphical shell.
+const controlPage = `<output id="output">0</output><script>
+function countTo(target) {
+  var n = 0;
+  while (n < target) { n = n + 1; }
+  return n;
+}
+var count = 0; // a line comment
+/* a block comment */
+if (count == 0) { count = 1; } else { count = 99; }
+if (false) { count = 100; } else if (count == 1) { count = count + 1; } else { count = 100; }
+count = countTo(4);
+var marker = "// not a comment"; /* markers in strings stay intact */
+if (marker == "// not a comment") {
+  document.getElementById("output").textContent = String(count) + ":" + marker;
+} else {
+  document.getElementById("output").textContent = "wrong branch";
+}
+</script>`;
+call("browser_open(" + JSON.stringify(controlPage) + ', "https://example.test/control")');
+assert.strictEqual(elements.output.textContent, "4:// not a comment", "comments, if/else, or while failed");
 
-console.log("ok graphical browser: DOM, JS subset, functions, events, sanitizing, and history");
+const loopError = raw('js_exec("while (true) { }", "")');
+assert.strictEqual(loopError, "E:loop iteration limit exceeded", "infinite loops must hit the iteration limit");
+
+console.log("ok graphical browser: DOM, JS subset, comments, control flow, functions, events, sanitizing, and history");

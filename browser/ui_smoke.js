@@ -74,26 +74,58 @@ assert.strictEqual(elements.output.textContent, "1");
 
 async function checkNetwork() {
   const requests = [];
+  const settle = () => new Promise(resolve => setTimeout(resolve, 0));
+  const proxyResponse = (target, body) => ({
+    ok: true,
+    status: 200,
+    url: "/api/fetch",
+    headers: {
+      get(name) {
+        return name === "X-Mathlog-Final-Url" ? encodeURIComponent(target) : null;
+      }
+    },
+    text() { return Promise.resolve(body); }
+  });
+  const directResponse = (target, body) => ({
+    ok: true,
+    status: 200,
+    url: target,
+    headers: { get() { return null; } },
+    text() { return Promise.resolve(body); }
+  });
   context.fetch = (request) => {
     requests.push(request);
-    return Promise.resolve({
-      ok: true,
-      status: 200,
-      url: request,
-      headers: {
-        get(name) {
-          return name === "X-Mathlog-Final-Url"
-            ? encodeURIComponent("http://127.0.0.1:18080/page")
-            : null;
-        }
-      },
-      text() { return Promise.resolve("<p>Proxied page</p>"); }
-    });
+    if (request === "https://remote.test/cors") {
+      return Promise.reject(new TypeError("Failed to fetch"));
+    }
+    if (request === "https://remote.test/missing") {
+      return Promise.resolve({
+        ok: false,
+        status: 404,
+        url: request,
+        headers: { get() { return null; } },
+        text() { return Promise.resolve("not found"); }
+      });
+    }
+    if (request.startsWith("/api/fetch?url=")) {
+      const target = decodeURIComponent(request.split("url=")[1]);
+      if (target === "http://127.0.0.1:18080/page") {
+        return Promise.resolve(proxyResponse(target, "<p>Proxied page</p>"));
+      }
+      return Promise.resolve(proxyResponse(target, "<p>Fallback page</p>"));
+    }
+    if (request === "https://remote.test/direct") {
+      return Promise.resolve(directResponse(request, "<p>Direct page</p>"));
+    }
+    if (request === "https://preview.test/relative-page") {
+      return Promise.resolve(directResponse(request, "<p>Relative page</p>"));
+    }
+    return Promise.reject(new Error("unexpected request: " + request));
   };
 
   elements.address.value = "http://127.0.0.1:18080/page";
   elements.go.fire("click");
-  await new Promise(resolve => setTimeout(resolve, 0));
+  await settle();
   assert.strictEqual(requests.length, 1);
   assert(requests[0].startsWith("/api/fetch?url="), "loopback URL bypassed the same-origin proxy");
   assert.strictEqual(decodeURIComponent(requests[0].split("url=")[1]), "http://127.0.0.1:18080/page");
@@ -102,12 +134,36 @@ async function checkNetwork() {
 
   elements.address.value = "/relative-page";
   elements.go.fire("click");
-  await new Promise(resolve => setTimeout(resolve, 0));
+  await settle();
   assert.strictEqual(requests[1], "https://preview.test/relative-page", "relative URL was not resolved against the preview origin");
+  assert(elements.page.innerHTML.includes("Relative page"));
+
+  elements.address.value = "https://remote.test/direct";
+  elements.go.fire("click");
+  await settle();
+  assert.strictEqual(requests[2], "https://remote.test/direct", "remote URL did not try direct fetch first");
+  assert(elements.page.innerHTML.includes("Direct page"));
+
+  elements.address.value = "https://remote.test/cors";
+  elements.go.fire("click");
+  await settle();
+  assert.strictEqual(requests[3], "https://remote.test/cors");
+  assert(requests[4].startsWith("/api/fetch?url="), "CORS failure did not use the proxy fallback");
+  assert.strictEqual(decodeURIComponent(requests[4].split("url=")[1]), "https://remote.test/cors");
+  assert(elements.page.innerHTML.includes("Fallback page"));
+  assert.strictEqual(elements.address.value, "https://remote.test/cors");
+
+  const beforeHttpError = requests.length;
+  elements.address.value = "https://remote.test/missing";
+  elements.go.fire("click");
+  await settle();
+  assert.strictEqual(requests.length, beforeHttpError + 1, "HTTP errors must not trigger proxy fallback");
+  assert.strictEqual(requests[beforeHttpError], "https://remote.test/missing");
+  assert(elements.status.textContent.includes("HTTP 404"), "HTTP error was not reported");
 }
 
 checkNetwork().then(() => {
-  console.log("ok graphical shell: boot, controls, events, loopback proxy, and relative URLs");
+  console.log("ok graphical shell: boot, controls, events, direct/proxy loading, HTTP errors, and relative URLs");
 }).catch(error => {
   console.error(error);
   process.exit(1);

@@ -121,15 +121,25 @@ cargo run --bin mljs -- build examples/hello.mlog -o build/hello-web
 ## متصفح ويب جرافيكي بلغة Mathlog
 
 الواجهة الحالية هي متصفح جرافيكي في متصفح عادي: تعرض HTML، وتنفّذ مجموعة
-محدودة من JavaScript (متغيرات، دوال، وأحداث أساسية) عبر محرّك مكتوب بـ Mathlog
-في `browser/js_subset.mlog` و`browser/mathlog_web.mlog`. لا يدّعي هذا المتصفح
-دعم JavaScript كاملاً أو متصفح Chrome مكتمل.
+محدودة من JavaScript (متغيرات، دوال، تعليقات، `if/else`، حلقات `while`، وأحداث
+أساسية) عبر محرّك مكتوب بـ Mathlog في `browser/js_subset.mlog` و
+`browser/mathlog_web.mlog`. لا يدّعي هذا المتصفح دعم JavaScript كاملاً أو
+متصفح Chrome مكتمل أو ضمان العمل مع كل موقع.
 
 ```sh
 cargo test                 # اختبارات المترجم والويب
 ./browser/build.sh         # ينتج browser/dist/index.html وapp.js
+python3 -m unittest discover -s browser -p 'serve_test.py'
 python3 browser/serve.py --directory browser/dist --port 8080
 # افتح http://localhost:8080/
+```
+
+التحميل يبدأ طلباً مباشراً، ويستخدم proxy نفس-origin للـ loopback أو كـ fallback
+عند فشل الشبكة/CORS. proxy الإنترنت البعيد غير مفعّل افتراضياً؛ لتجربة تطوير
+محلية فقط يمكن تشغيله صراحياً:
+
+```sh
+python3 browser/serve.py --directory browser/dist --port 8080 --allow-remote
 ```
 
 الصفحة التجريبية تحتوي زر Increment يختبر دورة DOM → حدث → محرّك Mathlog.

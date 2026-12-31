@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""Serve the generated browser and a small loopback-only fetch proxy.
+"""Serve the generated browser and a development fetch proxy.
 
 The preview browser runs outside the sandbox, so a browser cannot fetch
-http://127.0.0.1:PORT directly.  The UI sends those requests to this same-origin
-endpoint instead.  Remote Internet URLs are deliberately not proxied: they stay
-subject to the normal browser CORS policy.
-
-This is a development/preview server, not a production Internet proxy.
+http://127.0.0.1:PORT directly.  Loopback URLs always use this same-origin
+endpoint.  Remote Internet URLs can additionally be proxied only when the
+server is started explicitly with --allow-remote; this is a development/preview
+option, not a production Internet proxy.
 """
 from __future__ import annotations
 
@@ -23,6 +22,8 @@ LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1", "[::1]"}
 
 
 class PreviewHandler(SimpleHTTPRequestHandler):
+    allow_remote = False
+
     def do_GET(self) -> None:  # noqa: N802 - stdlib handler API
         if urlsplit(self.path).path == "/api/fetch":
             self._proxy_fetch()
@@ -43,8 +44,8 @@ class PreviewHandler(SimpleHTTPRequestHandler):
         if parsed.username or parsed.password:
             self._send_text(400, "URL credentials are not allowed")
             return
-        if parsed.hostname not in LOOPBACK_HOSTS:
-            self._send_text(403, "the preview proxy permits loopback URLs only")
+        if parsed.hostname not in LOOPBACK_HOSTS and not self.allow_remote:
+            self._send_text(403, "remote proxying is disabled; restart with --allow-remote")
             return
         if parsed.path == "/api/fetch":
             self._send_text(400, "recursive proxy requests are not allowed")
@@ -59,7 +60,7 @@ class PreviewHandler(SimpleHTTPRequestHandler):
             },
         )
         try:
-            with urlopen(request, timeout=20) as response:  # nosec B310 - loopback allowlist above
+            with urlopen(request, timeout=20) as response:  # nosec B310 - explicit development proxy policy
                 status = response.status
                 final_url = response.geturl()
                 content_type = response.headers.get("Content-Type", "text/html; charset=utf-8")
@@ -101,13 +102,20 @@ def main() -> None:
     parser.add_argument("--directory", default="browser/dist")
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument(
+        "--allow-remote",
+        action="store_true",
+        help="also proxy remote HTTP(S) URLs (development preview only)",
+    )
     args = parser.parse_args()
+    PreviewHandler.allow_remote = args.allow_remote
     directory = Path(args.directory).resolve()
     if not directory.is_dir():
         parser.error(f"directory does not exist: {directory}")
     handler = partial(PreviewHandler, directory=str(directory))
     server = ThreadingHTTPServer((args.host, args.port), handler)
-    print(f"Mathlog preview: http://{args.host}:{args.port}/ (loopback proxy enabled)", flush=True)
+    mode = "loopback + remote development proxy" if args.allow_remote else "loopback proxy only"
+    print(f"Mathlog preview: http://{args.host}:{args.port}/ ({mode})", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
