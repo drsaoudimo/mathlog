@@ -257,3 +257,58 @@ fn analyze_phis_handles_trailing_semicolon() {
     assert_eq!(map.get("block1").map(|v| v.len()), Some(1), "last predecessor lost: {map:?}");
     assert_eq!(map["block1"][0].2, "%2");
 }
+
+#[test]
+fn string_array_builtins_preserve_values() {
+    let src = r#"fn main() -> i32 {
+        let mut parts = ["a"];
+        let copy = array_push(parts, "b");
+        print(array_join(parts, "-"));
+        print(array_join(copy, "+"));
+        parts = array_push(parts, "c");
+        print(array_join(parts, "/"));
+        print(parts[0]);
+        print(copy[1]);
+        return 0;
+    }"#;
+    let expected = mathlog::run_source(src).expect("interpreter").output;
+    assert_eq!(expected, "a\na+b\na/c\na\nb\n");
+    let mir = mathlog::mir_of_source(src).expect("MIR");
+    let rust = mathlog::mir_backend::build_and_run_rs(&mathlog::mir_backend::emit_rs(&mir))
+        .expect("Rust string arrays");
+    assert_eq!(expected, rust, "Rust string arrays differ");
+    let js = mathlog::mir_backend::build_and_run_js(&mathlog::mir_backend::emit_js(&mir))
+        .expect("JS string arrays");
+    assert_eq!(expected, js, "JS string arrays differ");
+}
+
+#[test]
+fn rust_string_array_user_arguments_are_copied() {
+    // The source parser currently has no array type annotation syntax, so
+    // exercise the stable MIR boundary directly.  The function is called twice
+    // and the array is used afterwards; owned Rust Vec arguments must not move
+    // the caller's value.
+    let mir = r#"fn join(parts: array<string>, separator: string) -> string {
+block0:
+  %0: string = call array_join($parts, $separator);
+  return %0;
+}
+fn main() -> i32 {
+block0:
+  %0: array<string> = array<string> ["a"];
+  let mut $parts: array<string> = %0;
+  %1: array<string> = call array_push($parts, "b");
+  $parts = %1;
+  %2: string = call join($parts, "-");
+  %3: nil = call print(%2);
+  %4: string = call join($parts, "/");
+  %5: nil = call print(%4);
+  %6: string = call array_join($parts, ".");
+  %7: nil = call print(%6);
+  return 0;
+}
+"#;
+    let rust = mathlog::mir_backend::build_and_run_rs(&mathlog::mir_backend::emit_rs(mir))
+        .expect("Rust array user arguments");
+    assert_eq!(rust, "a-b\na/b\na.b\n");
+}

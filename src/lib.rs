@@ -1,5 +1,10 @@
 pub mod a1;
 pub mod foundation;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod host;
+#[cfg(target_arch = "wasm32")]
+#[path = "host_stub.rs"]
+pub mod host;
 pub mod ast;
 pub mod error;
 pub mod interpreter;

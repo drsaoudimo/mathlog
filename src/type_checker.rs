@@ -878,6 +878,189 @@ impl TypeChecker<'_> {
                 }
                 Ok(ValueType::Bool)
             }
+            "array_push" => {
+                if arg_types.len() != 2 || arg_types[1] != ValueType::String {
+                    return Err(MathlogError::at(
+                        "'array_push' expects (array<string>, string)",
+                        *span,
+                    ));
+                }
+                match &arg_types[0] {
+                    ValueType::Array(element) if element.as_ref() == &ValueType::String => {
+                        Ok(arg_types[0].clone())
+                    }
+                    other => Err(MathlogError::at(
+                        format!("'array_push' expects array<string>, got {}", other.name()),
+                        *span,
+                    )),
+                }
+            }
+            "array_join" => {
+                if arg_types.len() != 2 || arg_types[1] != ValueType::String {
+                    return Err(MathlogError::at(
+                        "'array_join' expects (array<string>, string)",
+                        *span,
+                    ));
+                }
+                match &arg_types[0] {
+                    ValueType::Array(element) if element.as_ref() == &ValueType::String => {
+                        Ok(ValueType::String)
+                    }
+                    other => Err(MathlogError::at(
+                        format!("'array_join' expects array<string>, got {}", other.name()),
+                        *span,
+                    )),
+                }
+            }
+            // Host and string facilities used by native applications.  They
+            // have explicit signatures here so the front end remains useful
+            // to every backend, including backends without a host runtime.
+            "args_count" | "http_status" => {
+                if !arg_types.is_empty() {
+                    return Err(MathlogError::at(
+                        format!("'{name}' takes no arguments"),
+                        *span,
+                    ));
+                }
+                Ok(ValueType::I64)
+            }
+            "http_content_type" | "http_error" | "http_final_url" | "file_error"
+            | "read_line" => {
+                if !arg_types.is_empty() {
+                    return Err(MathlogError::at(
+                        format!("'{name}' takes no arguments"),
+                        *span,
+                    ));
+                }
+                Ok(ValueType::String)
+            }
+            "format_i64" => {
+                if arg_types.len() != 1 {
+                    return Err(MathlogError::at(
+                        "'format_i64' expects exactly one argument",
+                        *span,
+                    ));
+                }
+                ensure_convertible(&arg_types[0], &ValueType::I64)
+                    .map_err(|error| error.located(*span))?;
+                Ok(ValueType::String)
+            }
+            "arg_at" => {
+                if arg_types.len() != 1 {
+                    return Err(MathlogError::at(
+                        "'arg_at' expects exactly one argument",
+                        *span,
+                    ));
+                }
+                ensure_convertible(&arg_types[0], &ValueType::I64)
+                    .map_err(|error| error.located(*span))?;
+                Ok(ValueType::String)
+            }
+            "file_read" | "http_get" | "getenv" | "http_header" | "str_lower"
+            | "str_upper" | "str_trim" | "str_ascii_lower" => {
+                if arg_types.len() != 1 {
+                    return Err(MathlogError::at(
+                        format!("'{name}' expects exactly one argument"),
+                        *span,
+                    ));
+                }
+                if arg_types[0] != ValueType::String {
+                    return Err(MathlogError::at(
+                        format!("'{name}' expects a string argument, got {}", arg_types[0].name()),
+                        *span,
+                    ));
+                }
+                Ok(ValueType::String)
+            }
+            "eprint" | "file_write" => {
+                let expected = if name == "eprint" { 1 } else { 2 };
+                if arg_types.len() != expected {
+                    return Err(MathlogError::at(
+                        format!("'{name}' expects exactly {expected} argument(s)"),
+                        *span,
+                    ));
+                }
+                if arg_types.iter().any(|ty| *ty != ValueType::String) {
+                    return Err(MathlogError::at(
+                        format!("'{name}' expects string argument(s)"),
+                        *span,
+                    ));
+                }
+                Ok(ValueType::I64)
+            }
+            "str_byte_len" => {
+                if arg_types.len() != 1 || arg_types[0] != ValueType::String {
+                    return Err(MathlogError::at(
+                        "'str_byte_len' expects one string argument",
+                        *span,
+                    ));
+                }
+                Ok(ValueType::I64)
+            }
+            "str_find_byte" => {
+                if arg_types.len() != 3
+                    || arg_types[0] != ValueType::String
+                    || arg_types[1] != ValueType::String
+                {
+                    return Err(MathlogError::at(
+                        "'str_find_byte' expects (string, string, integer)",
+                        *span,
+                    ));
+                }
+                ensure_convertible(&arg_types[2], &ValueType::I64)
+                    .map_err(|error| error.located(*span))?;
+                Ok(ValueType::I64)
+            }
+            "str_slice_bytes" => {
+                if arg_types.len() != 3 || arg_types[0] != ValueType::String {
+                    return Err(MathlogError::at(
+                        "'str_slice_bytes' expects (string, integer, integer)",
+                        *span,
+                    ));
+                }
+                ensure_convertible(&arg_types[1], &ValueType::I64)
+                    .map_err(|error| error.located(*span))?;
+                ensure_convertible(&arg_types[2], &ValueType::I64)
+                    .map_err(|error| error.located(*span))?;
+                Ok(ValueType::String)
+            }
+            "str_find" => {
+                if arg_types.len() != 2
+                    || arg_types.iter().any(|ty| *ty != ValueType::String)
+                {
+                    return Err(MathlogError::at(
+                        "'str_find' expects (string, string)",
+                        *span,
+                    ));
+                }
+                Ok(ValueType::I64)
+            }
+            "str_replace" => {
+                if arg_types.len() != 3
+                    || arg_types.iter().any(|ty| *ty != ValueType::String)
+                {
+                    return Err(MathlogError::at(
+                        "'str_replace' expects (string, string, string)",
+                        *span,
+                    ));
+                }
+                Ok(ValueType::String)
+            }
+            "str_starts_with" | "str_ends_with" | "url_resolve" => {
+                if arg_types.len() != 2
+                    || arg_types.iter().any(|ty| *ty != ValueType::String)
+                {
+                    return Err(MathlogError::at(
+                        format!("'{name}' expects (string, string)"),
+                        *span,
+                    ));
+                }
+                Ok(if name == "url_resolve" {
+                    ValueType::String
+                } else {
+                    ValueType::Bool
+                })
+            }
             _ => {
                 let signature = self.semantic.functions.get(name).cloned().ok_or_else(|| {
                     MathlogError::at(format!("undefined function '{name}'"), *span)

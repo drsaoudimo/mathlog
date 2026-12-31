@@ -1198,6 +1198,22 @@ impl Backend for JsBackend {
             "len" => Some(format!("{}.length", args.trim())),
             "pi" => Some("Math.PI".to_string()),
             "format_hm" => Some(format!("format_hm({})", args.trim())),
+            "array_push" => {
+                let parts = split_args(args);
+                if parts.len() == 2 {
+                    Some(format!("[...{}, {}]", parts[0].trim(), parts[1].trim()))
+                } else {
+                    None
+                }
+            }
+            "array_join" => {
+                let parts = split_args(args);
+                if parts.len() == 2 {
+                    Some(format!("{}.join({})", parts[0].trim(), parts[1].trim()))
+                } else {
+                    None
+                }
+            }
             _ => None,
         }
     }
@@ -1535,7 +1551,11 @@ fn rs_is_float(t: &str) -> bool {
 
 fn rs_is_string(t: &str) -> bool {
     let t = t.trim();
-    t == "string" || t == "&string" || t.starts_with("array<string")
+    t == "string" || t == "&string"
+}
+
+fn rs_is_string_array(t: &str) -> bool {
+    t.trim().starts_with("array<string")
 }
 
 fn rs_is_bool(t: &str) -> bool {
@@ -1569,6 +1589,14 @@ fn rs_ident(name: &str) -> String {
 /// Type d'une expression MIR non annotée (inférence locale).
 fn infer_type(expr: &str, types: &HashMap<String, String>) -> String {
     let e = expr.trim();
+    // String literals may contain operator characters and whitespace (for
+    // example "- " or "\n\n").  They are atoms, not arithmetic expressions.
+    if e.len() >= 2 && e.starts_with('"') && e.ends_with('"') {
+        return "string".to_string();
+    }
+    if e == "true" || e == "false" {
+        return "bool".to_string();
+    }
     if let Some(rest) = e.strip_prefix("convert ") {
         if let Some(pos) = rest.find(" to ") {
             return rest[pos + 4..].trim().to_string();
@@ -1622,8 +1650,16 @@ fn infer_type(expr: &str, types: &HashMap<String, String>) -> String {
     if let Some(call) = e.strip_prefix("call ") {
         let fname = call.split('(').next().unwrap_or("").trim();
         return match fname {
-            "len" => "i64".to_string(),
-            "format_hm" => "string".to_string(),
+            "len" | "args_count" | "http_status" | "file_write" | "eprint" | "str_find"
+            | "str_byte_len" | "str_find_byte" => "i64".to_string(),
+            "format_hm" | "http_get" | "http_content_type" | "http_error"
+            | "http_final_url" | "http_header" | "file_read" | "file_error" | "read_line"
+            | "getenv" | "arg_at" | "format_i64" | "str_lower" | "str_ascii_lower" | "str_upper"
+            | "str_trim"
+            | "str_replace" | "str_slice_bytes" | "url_resolve" => "string".to_string(),
+            "str_starts_with" | "str_ends_with" => "bool".to_string(),
+            "array_push" => "array<string>".to_string(),
+            "array_join" => "string".to_string(),
             "pi" => "f64".to_string(),
             _ => "i64".to_string(),
         };
@@ -1874,6 +1910,7 @@ fn max<T: Into<f64>, U: Into<f64>>(a: T, b: U) -> f64 {
 }
 "#
         .to_string()
+        + include_str!("host.rs")
     }
 
     fn predeclares(&self) -> bool {
@@ -1909,10 +1946,12 @@ fn max<T: Into<f64>, U: Into<f64>>(a: T, b: U) -> f64 {
         let mut s = String::new();
         let state = f.body.contains("jump ") || f.body.contains("branch ");
         s.push_str(&format!("  {}block: i64 = 0;\n", if state { "let mut " } else { "let " }));
+        let mut declared = HashSet::new();
         for (n, t) in &list {
-            if params.contains(n.as_str()) {
-                continue; // déjà déclaré par les paramètres
+            if params.contains(n.as_str()) || declared.contains(n) {
+                continue; // déjà déclaré par les paramètres ou une declaration antérieure
             }
+            declared.insert(n.clone());
             let ty = rs_type_s(t);
             let init = if rs_is_user(t) {
                 rs_default_value(self, t)
@@ -2094,10 +2133,81 @@ fn max<T: Into<f64>, U: Into<f64>>(a: T, b: U) -> f64 {
     }
 
     fn call(&self, name: &str, args: &str, vars: &HashMap<String, String>) -> Option<String> {
+        let borrowed_args = || {
+            split_args(args)
+                .iter()
+                .map(|argument| format!("&{}", argument.trim()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
         match name {
             "len" => Some(format!("ml_len_arg(&{})", args.trim())),
             "pi" => Some("std::f64::consts::PI".to_string()),
             "format_hm" => Some(format!("format_hm({})", args.trim())),
+            "args_count" | "http_status" | "http_content_type" | "http_error"
+            | "http_final_url" | "file_error" | "read_line" => {
+                Some(format!("ml_{name}()"))
+            }
+            "array_push" => {
+                let parts = split_args(args);
+                if parts.len() == 2 {
+                    Some(format!(
+                        "ml_array_push({}.clone(), ml_into_string(&{}))",
+                        parts[0].trim(),
+                        parts[1].trim()
+                    ))
+                } else {
+                    None
+                }
+            }
+            "array_join" => {
+                let parts = split_args(args);
+                if parts.len() == 2 {
+                    Some(format!(
+                        "ml_array_join(&{}, &{})",
+                        parts[0].trim(),
+                        parts[1].trim()
+                    ))
+                } else {
+                    None
+                }
+            }
+            "arg_at" => Some(format!("ml_arg_at({})", args.trim())),
+            "format_i64" => Some(format!("ml_format_i64({})", args.trim())),
+            "str_byte_len" => Some(format!("ml_str_byte_len(&{})", args.trim())),
+            "str_find_byte" => {
+                let parts = split_args(args);
+                if parts.len() == 3 {
+                    Some(format!(
+                        "ml_str_find_byte(&{}, &{}, {})",
+                        parts[0].trim(),
+                        parts[1].trim(),
+                        parts[2].trim()
+                    ))
+                } else {
+                    None
+                }
+            }
+            "str_slice_bytes" => {
+                let parts = split_args(args);
+                if parts.len() == 3 {
+                    Some(format!(
+                        "ml_str_slice_bytes(&{}, {}, {})",
+                        parts[0].trim(),
+                        parts[1].trim(),
+                        parts[2].trim()
+                    ))
+                } else {
+                    None
+                }
+            }
+            "http_get" | "http_header" | "file_read" | "getenv" | "str_lower"
+            | "str_upper" | "str_trim" | "str_ascii_lower" | "eprint" => {
+                Some(format!("ml_{name}({})", borrowed_args()))
+            }
+            "file_write" | "str_find" | "str_starts_with" | "str_ends_with"
+            | "url_resolve" => Some(format!("ml_{name}({})", borrowed_args())),
+            "str_replace" => Some(format!("ml_str_replace({})", borrowed_args())),
             _ => self.call_user(name, args, vars),
         }
     }
@@ -2128,6 +2238,13 @@ fn max<T: Into<f64>, U: Into<f64>>(a: T, b: U) -> f64 {
                 })
             };
             let is_str = a_ty == "string" || (a.starts_with('"') && a.ends_with('"'));
+            // Arrays are values in Mathlog.  Rust Vec arguments would
+            // otherwise move the caller's array and make later uses fail.
+            let array_param = params.get(i).map(|p| rs_is_array(p)).unwrap_or(false);
+            if array_param || rs_is_array(&a_ty) {
+                out.push(format!("{}.clone()", a));
+                continue;
+            }
             // coercition vers le type du paramètre (entier <-> flottant)
             if let Some(p) = params.get(i) {
                 if rs_is_float(p) && !rs_is_float(&a_ty) && !is_str {
@@ -2149,7 +2266,7 @@ fn max<T: Into<f64>, U: Into<f64>>(a: T, b: U) -> f64 {
     }
 
     fn index(&self, arr: &str, idx: &str, ty: &str) -> String {
-        if rs_is_string(ty) {
+        if rs_is_string_array(ty) {
             // tableau de chaînes : clone pour éviter une sortie de valeur
             format!("{}.clone()", format!("{}[{1} as usize]", arr, idx))
         } else {
@@ -2171,7 +2288,7 @@ fn max<T: Into<f64>, U: Into<f64>>(a: T, b: U) -> f64 {
 
     fn array_literal(&self, ty: &str, name: &str, elems: &[String]) -> Option<String> {
         let n = self.ident(name);
-        if rs_is_string(ty) {
+        if rs_is_string_array(ty) {
             let els: Vec<String> = elems
                 .iter()
                 .map(|e| {
@@ -2339,7 +2456,7 @@ fn max<T: Into<f64>, U: Into<f64>>(a: T, b: U) -> f64 {
         } else if rs_is_string(ty) {
             Some(format!("  let {}: String = String::new();\n", n))
         } else if rs_is_array(ty) {
-            Some(format!("  let {}: Vec<i64> = Vec::new();\n", n))
+            Some(format!("  let {}: {} = Vec::new();\n", n, rt))
         } else if rs_is_bool(ty) {
             Some(format!("  let {}: bool = false;\n", n))
         } else if rs_is_float(ty) {
@@ -2506,10 +2623,11 @@ fn annotate_untyped(mir: &str) -> String {
                 if let Some((_kw, lhs, _expr, has_type)) = parse_decl(t) {
                     if has_type {
                         if let Some((n, ty)) = lhs.split_once(':') {
-                            current.insert(
-                                n.trim().trim_start_matches('$').trim_start_matches('%').to_string(),
-                                ty.trim().to_string(),
-                            );
+                            current
+                                .entry(
+                                    n.trim().trim_start_matches('$').trim_start_matches('%').to_string(),
+                                )
+                                .or_insert_with(|| ty.trim().to_string());
                         }
                     }
                 }
@@ -2544,19 +2662,12 @@ fn annotate_untyped(mir: &str) -> String {
             continue;
         }
         let name = lhs.trim_start_matches('$').trim_start_matches('%').to_string();
-        let inferred = infer_type(expr, &types);
-        // on conserve un type déclaré connu si l'inférence ne voit pas l'atome
-        let ty = match types.get(&name) {
-            Some(existing) => {
-                let bare = !expr.chars().any(|c| "+-*/%<>=!( )".contains(c));
-                if bare && inferred == "i64" && existing != "i64" {
-                    existing.clone()
-                } else {
-                    inferred.clone()
-                }
-            }
-            None => inferred.clone(),
-        };
+        // A variable has one function-wide MIR type.  In particular, do not
+        // re-infer a known string from a literal containing spaces or '-'.
+        let ty = types
+            .get(&name)
+            .cloned()
+            .unwrap_or_else(|| infer_type(expr, &types));
         types.insert(name, ty.clone());
         out.push(format!("{}{}{}: {} = {};", indent, kw, lhs, ty, expr));
     }
@@ -2648,6 +2759,12 @@ fn translate_args(args: &str, vars: &HashMap<String, String>, b: &dyn Backend) -
 
 fn translate_expr(expr: &str, vars: &HashMap<String, String>, b: &dyn Backend) -> String {
     let e = expr.trim();
+    // NOT(x) — logical negation. All three native targets use `!` for bool.
+    if let Some(inner) = e.strip_prefix("NOT(") {
+        if let Some(inner) = inner.strip_suffix(')') {
+            return format!("!({})", translate_expr(inner, vars, b));
+        }
+    }
     // NEGATE(x) — négation (MIR peut l'écrire sans le préfixe call)
     if let Some(inner) = e.strip_prefix("NEGATE(") {
         if let Some(inner) = inner.strip_suffix(')') {

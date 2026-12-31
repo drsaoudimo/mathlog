@@ -118,6 +118,38 @@ cargo run --bin mljs -- build examples/hello.mlog -o build/hello-web
 - إضافة قابم جديد (Kotlin/Android، C#/Windows، raylib) = تطبيق `Backend`
   فقط: نوع الإخراج، التعليمة، الحالة العامة، phi، والجداول. لا يتغيّر المترجم.
 
+## متصفح إنترنت نصّي بلغة Mathlog (Linux)
+
+يوجد نموذج عامل في `browser/mathlog_browser.mlog`: محلّل HTML، عرض نصّي،
+استخراج الروابط، Redirects، وسجل Back/Forward مكتوبة كلها بـ Mathlog. طبقة
+`src/host.rs` تقتصر على خدمات Linux (TCP/HTTP، الملفات، arguments، stdin، وHTTPS
+عبر curl).
+
+**المتطلبات:** نظام Linux، وRust/Cargo بإصدار 1.75 أو أحدث مع linker يعمل،
+و`curl` على `PATH` للطلبات HTTPS فقط. HTTP العادي لا يحتاج curl. لا توجد
+اعتماديات Rust خارجية. اختبارات Backend الكاملة قد تحتاج GCC وNode.js أيضاً.
+
+من جذر المستودع:
+
+```sh
+cargo test                 # اختياري: فحص المترجم والاختبارات
+./browser/build.sh         # بناء mlc ثم المتصفح الأصلي
+./browser/dist/app https://example.com
+./browser/dist/app http://127.0.0.1:8080/page --links
+```
+
+وللتثبيت من فرع العمل على GitHub:
+
+```sh
+git clone https://github.com/drsaoudimo/mathlog.git
+cd mathlog
+git checkout arena/14ebf3e3-mathlog
+./browser/build.sh
+```
+
+هذا متصفح نصّي أساسي، وليس متصفحاً جرافيكياً مكتملاً: لا ينفّذ JavaScript ولا
+يعرض CSS/الصور/التبويبات. التفاصيل وأوامر التشغيل والقيود في `browser/README.md`.
+
 ## آلة حاسبة علمية مكتوبة بـ Mathlog (ويب)
 
 `examples/scicalc.mlog` محرّك آلة حاسبة علمية كامل بلغة Mathlog نفسها: محلّل

@@ -1,0 +1,654 @@
+module mathlog_browser;
+
+// Mathlog Internet Browser
+// The document parser, renderer, link resolver policy, and history are Mathlog.
+// host.rs supplies only operating-system services (HTTP/TLS, files, args, stdin).
+
+fn byte_at(text: string, index: i64) -> string {
+    return str_slice_bytes(text, index, index + 1);
+}
+
+fn html_decode(input: string) -> string {
+    let mut text = input;
+    text = str_replace(text, "&lt;", "<");
+    text = str_replace(text, "&gt;", ">");
+    text = str_replace(text, "&quot;", "\"");
+    text = str_replace(text, "&#39;", "'");
+    text = str_replace(text, "&apos;", "'");
+    text = str_replace(text, "&nbsp;", " ");
+    text = str_replace(text, "&amp;", "&");
+    return text;
+}
+
+fn normalize_text(input: string) -> string {
+    let mut text = html_decode(input);
+    text = str_replace(text, "\r", " ");
+    text = str_replace(text, "\n", " ");
+    text = str_replace(text, "\t", " ");
+    while str_contains(text, "  ") {
+        text = str_replace(text, "  ", " ");
+    }
+    return str_trim(text);
+}
+
+// Find a tag's closing angle bracket without being fooled by '>' in quotes.
+fn find_tag_end(html: string, start: i64) -> i64 {
+    let n = str_byte_len(html);
+    let mut i = start;
+    let mut quote = "";
+    while i < n {
+        let c = byte_at(html, i);
+        if quote == "" {
+            if c == ">" {
+                return i;
+            }
+            if c == "\"" || c == "'" {
+                quote = c;
+            }
+        } else if c == quote {
+            quote = "";
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn tag_is_closing(raw_tag: string) -> bool {
+    return str_starts_with(str_trim(raw_tag), "/");
+}
+
+fn tag_name(raw_tag: string) -> string {
+    let mut tag = str_ascii_lower(str_trim(raw_tag));
+    tag = str_replace(tag, "\t", " ");
+    tag = str_replace(tag, "\r", " ");
+    tag = str_replace(tag, "\n", " ");
+    if str_starts_with(tag, "/") {
+        tag = str_trim(str_slice_bytes(tag, 1, str_byte_len(tag)));
+    }
+    let space = str_find_byte(tag, " ", 0);
+    if space >= 0 {
+        tag = str_slice_bytes(tag, 0, space);
+    }
+    if str_ends_with(tag, "/") {
+        tag = str_slice_bytes(tag, 0, str_byte_len(tag) - 1);
+    }
+    return tag;
+}
+
+// A small HTML attribute scanner. It handles quoted and unquoted values and
+// does not confuse slashes in URLs with the end of an attribute.
+fn tag_attribute(raw_tag: string, wanted: string) -> string {
+    let tag = str_replace(raw_tag, "\t", " ");
+    let n = str_byte_len(tag);
+    let mut i = 0;
+    while i < n && byte_at(tag, i) != " " && byte_at(tag, i) != "/" {
+        i = i + 1;
+    }
+    while i < n {
+        while i < n && (byte_at(tag, i) == " " || byte_at(tag, i) == "/") {
+            i = i + 1;
+        }
+        if i >= n {
+            break;
+        }
+        let name_start = i;
+        while i < n && byte_at(tag, i) != " " && byte_at(tag, i) != "=" && byte_at(tag, i) != "/" {
+            i = i + 1;
+        }
+        let attribute = str_ascii_lower(str_slice_bytes(tag, name_start, i));
+        while i < n && byte_at(tag, i) == " " {
+            i = i + 1;
+        }
+        let mut value = "";
+        if i < n && byte_at(tag, i) == "=" {
+            i = i + 1;
+            while i < n && byte_at(tag, i) == " " {
+                i = i + 1;
+            }
+            if i < n && (byte_at(tag, i) == "\"" || byte_at(tag, i) == "'") {
+                let quote = byte_at(tag, i);
+                i = i + 1;
+                let value_start = i;
+                while i < n && byte_at(tag, i) != quote {
+                    i = i + 1;
+                }
+                value = str_slice_bytes(tag, value_start, i);
+                if i < n {
+                    i = i + 1;
+                }
+            } else {
+                let value_start = i;
+                while i < n && byte_at(tag, i) != " " {
+                    i = i + 1;
+                }
+                value = str_slice_bytes(tag, value_start, i);
+            }
+        }
+        if attribute == wanted {
+            return html_decode(value);
+        }
+    }
+    return "";
+}
+
+// Strip tags from a fragment, used for titles and anchor labels. Chunks are
+// joined once at the end instead of copying the whole fragment per text node.
+fn plain_text(html: string) -> string {
+    let lower = str_ascii_lower(html);
+    let n = str_byte_len(html);
+    let mut parts = [""];
+    let mut last = "";
+    let mut i = 0;
+    while i < n {
+        let left = str_find_byte(lower, "<", i);
+        if left < 0 {
+            let cleaned = normalize_text(str_slice_bytes(html, i, n));
+            if cleaned != "" {
+                let mut addition: string = cleaned;
+                if last != "" && !str_ends_with(last, " ") && !str_ends_with(last, "\n") {
+                    addition = " " + cleaned;
+                }
+                parts = array_push(parts, addition);
+                last = cleaned;
+            }
+            break;
+        }
+        if left > i {
+            let cleaned = normalize_text(str_slice_bytes(html, i, left));
+            if cleaned != "" {
+                let mut addition: string = cleaned;
+                if last != "" && !str_ends_with(last, " ") && !str_ends_with(last, "\n") {
+                    addition = " " + cleaned;
+                }
+                parts = array_push(parts, addition);
+                last = cleaned;
+            }
+        }
+        let right = find_tag_end(html, left + 1);
+        if right < 0 {
+            let cleaned = normalize_text(str_slice_bytes(html, left, n));
+            if cleaned != "" {
+                let mut addition: string = cleaned;
+                if last != "" && !str_ends_with(last, " ") && !str_ends_with(last, "\n") {
+                    addition = " " + cleaned;
+                }
+                parts = array_push(parts, addition);
+                last = cleaned;
+            }
+            break;
+        }
+        i = right + 1;
+    }
+    return str_trim(array_join(parts, ""));
+}
+
+fn extract_title(html: string) -> string {
+    let lower = str_ascii_lower(html);
+    let open = str_find_byte(lower, "<title", 0);
+    if open < 0 {
+        return "";
+    }
+    let open_end = find_tag_end(html, open + 1);
+    if open_end < 0 {
+        return "";
+    }
+    let close = str_find_byte(lower, "</title>", open_end + 1);
+    if close < 0 {
+        return "";
+    }
+    return normalize_text(plain_text(str_slice_bytes(html, open_end + 1, close)));
+}
+
+fn is_block_tag(name: string) -> bool {
+    return name == "p" || name == "div" || name == "section" || name == "article"
+        || name == "header" || name == "footer" || name == "nav" || name == "main"
+        || name == "aside" || name == "form" || name == "table" || name == "tr"
+        || name == "ul" || name == "ol" || name == "blockquote" || name == "pre";
+}
+
+fn is_heading_tag(name: string) -> bool {
+    return name == "h1" || name == "h2" || name == "h3" || name == "h4"
+        || name == "h5" || name == "h6";
+}
+
+// Render a useful text representation of an HTML document. Script, style and
+// title bodies are skipped; titles are emitted once at the top. Text nodes are
+// accumulated in a Vec-backed Mathlog array and joined once, avoiding quadratic
+// string copying on large pages.
+fn render_page(html: string, base_url: string) -> string {
+    let lower = str_ascii_lower(html);
+    let n = str_byte_len(html);
+    let title = extract_title(html);
+    let mut parts = [""];
+    let mut last = "";
+    if title != "" {
+        parts = array_push(parts, title + "\n\n");
+        last = "\n\n";
+    }
+    let mut i = 0;
+    while i < n {
+        let left = str_find_byte(lower, "<", i);
+        if left < 0 {
+            let cleaned = normalize_text(str_slice_bytes(html, i, n));
+            if cleaned != "" {
+                let mut addition: string = cleaned;
+                if last != "" && !str_ends_with(last, " ") && !str_ends_with(last, "\n") {
+                    addition = " " + cleaned;
+                }
+                parts = array_push(parts, addition);
+                last = cleaned;
+            }
+            break;
+        }
+        if left > i {
+            let cleaned = normalize_text(str_slice_bytes(html, i, left));
+            if cleaned != "" {
+                let mut addition: string = cleaned;
+                if last != "" && !str_ends_with(last, " ") && !str_ends_with(last, "\n") {
+                    addition = " " + cleaned;
+                }
+                parts = array_push(parts, addition);
+                last = cleaned;
+            }
+        }
+        let right = find_tag_end(html, left + 1);
+        if right < 0 {
+            let cleaned = normalize_text(str_slice_bytes(html, left, n));
+            if cleaned != "" {
+                let mut addition: string = cleaned;
+                if last != "" && !str_ends_with(last, " ") && !str_ends_with(last, "\n") {
+                    addition = " " + cleaned;
+                }
+                parts = array_push(parts, addition);
+                last = cleaned;
+            }
+            break;
+        }
+        let raw_tag = str_slice_bytes(html, left + 1, right);
+        let name = tag_name(raw_tag);
+        let closing = tag_is_closing(raw_tag);
+        if !closing && (name == "script" || name == "style" || name == "noscript" || name == "title") {
+            let close_marker = "</" + name;
+            let close = str_find_byte(lower, close_marker, right + 1);
+            if close < 0 {
+                i = n;
+                continue;
+            }
+            let close_end = find_tag_end(html, close + 2);
+            if close_end < 0 {
+                i = n;
+            } else {
+                i = close_end + 1;
+            }
+            continue;
+        }
+        if name == "br" {
+            parts = array_push(parts, "\n");
+            last = "\n";
+        } else if name == "hr" {
+            parts = array_push(parts, "\n\n----------------------------------------\n");
+            last = "\n";
+        } else if name == "li" && !closing {
+            parts = array_push(parts, "\n\n- ");
+            last = "- ";
+        } else if is_heading_tag(name) {
+            if closing {
+                parts = array_push(parts, "\n\n");
+                last = "\n\n";
+            } else {
+                parts = array_push(parts, "\n\n# ");
+                last = "# ";
+            }
+        } else if is_block_tag(name) {
+            parts = array_push(parts, "\n\n");
+            last = "\n\n";
+        } else if name == "img" && !closing {
+            let alt = normalize_text(tag_attribute(raw_tag, "alt"));
+            if alt != "" {
+                let mut addition: string = alt;
+                if last != "" && !str_ends_with(last, " ") && !str_ends_with(last, "\n") {
+                    addition = " " + alt;
+                }
+                parts = array_push(parts, addition);
+                last = alt;
+            }
+        } else if name == "input" && !closing {
+            let mut addition: string = "[input]";
+            if last != "" && !str_ends_with(last, " ") && !str_ends_with(last, "\n") {
+                addition = " [input]";
+            }
+            parts = array_push(parts, addition);
+            last = "[input]";
+        }
+        i = right + 1;
+    }
+    if base_url == "" {
+        return str_trim(array_join(parts, ""));
+    }
+    return str_trim(array_join(parts, ""));
+}
+
+// Links are encoded as url TAB label NUL records. The records are accumulated
+// in an array and joined once, so link-heavy pages do not repeatedly copy the
+// complete link list.
+fn extract_links(html: string, base_url: string) -> string {
+    let lower = str_ascii_lower(html);
+    let n = str_byte_len(html);
+    let mut parts = [""];
+    let mut i = 0;
+    while i < n {
+        let left = str_find_byte(lower, "<a", i);
+        if left < 0 {
+            break;
+        }
+        let after = left + 2;
+        if after < n {
+            let c = byte_at(lower, after);
+            if c != " " && c != ">" && c != "/" && c != "\t" {
+                i = after;
+                continue;
+            }
+        }
+        let right = find_tag_end(html, left + 1);
+        if right < 0 {
+            break;
+        }
+        let raw_tag = str_slice_bytes(html, left + 1, right);
+        let href = tag_attribute(raw_tag, "href");
+        let close = str_find_byte(lower, "</a>", right + 1);
+        let mut label_end = n;
+        if close >= 0 {
+            label_end = close;
+        }
+        let label = normalize_text(plain_text(str_slice_bytes(html, right + 1, label_end)));
+        if href != "" {
+            let resolved = url_resolve(base_url, href);
+            if str_starts_with(resolved, "http://") || str_starts_with(resolved, "https://") {
+                if label == "" {
+                    parts = array_push(parts, resolved + "\t" + resolved + "\0");
+                } else {
+                    parts = array_push(parts, resolved + "\t" + label + "\0");
+                }
+            }
+        }
+        if close < 0 {
+            i = right + 1;
+        } else {
+            i = close + 4;
+        }
+    }
+    return array_join(parts, "");
+}
+
+fn print_links(links: string) {
+    let n = str_byte_len(links);
+    let mut number: i64 = 1;
+    let mut i = 0;
+    while i < n {
+        let end = str_find_byte(links, "\0", i);
+        if end < 0 {
+            break;
+        }
+        let record = str_slice_bytes(links, i, end);
+        let tab = str_find_byte(record, "\t", 0);
+        let mut url = record;
+        let mut label = record;
+        if tab >= 0 {
+            url = str_slice_bytes(record, 0, tab);
+            label = str_slice_bytes(record, tab + 1, str_byte_len(record));
+        }
+        print("[" + format_i64(number) + "] " + label + "  " + url);
+        number = number + 1;
+        i = end + 1;
+    }
+}
+
+fn fetch_url(url: string) -> string {
+    if url == "about:blank" {
+        return "";
+    }
+    return http_get(url);
+}
+
+// The host follows redirects and records the effective URL.  Use it as the
+// base for relative links and as the browser's current location.
+fn fetched_url(fallback: string) -> string {
+    if fallback == "about:blank" {
+        return fallback;
+    }
+    let final_url = http_final_url();
+    if final_url == "" {
+        return fallback;
+    }
+    return final_url;
+}
+
+fn show_page(url: string, html: string) -> i32 {
+    if url == "about:blank" {
+        print("Mathlog Browser — about:blank");
+        return 0;
+    }
+    let error = http_error();
+    if error != "" {
+        print("error: " + error);
+        return 1;
+    }
+    let status = http_status();
+    if status != 0 {
+        print("[" + format_i64(status) + "] " + url);
+    } else {
+        print(url);
+    }
+    let rendered = render_page(html, url);
+    if rendered == "" {
+        print("[empty page]");
+    } else {
+        print(rendered);
+    }
+    return 0;
+}
+
+fn history_add(history: string, url: string) -> string {
+    if url == "" || url == "about:blank" {
+        return history;
+    }
+    return history + url + "\0";
+}
+
+fn history_last(history: string) -> string {
+    let n = str_byte_len(history);
+    if n == 0 {
+        return "";
+    }
+    let mut i = n - 1;
+    while i > 0 {
+        i = i - 1;
+        if byte_at(history, i) == "\0" {
+            return str_slice_bytes(history, i + 1, n - 1);
+        }
+    }
+    return str_slice_bytes(history, 0, n - 1);
+}
+
+fn history_pop(history: string) -> string {
+    let n = str_byte_len(history);
+    if n <= 1 {
+        return "";
+    }
+    let mut i = n - 1;
+    while i > 0 {
+        i = i - 1;
+        if byte_at(history, i) == "\0" {
+            return str_slice_bytes(history, 0, i + 1);
+        }
+    }
+    return "";
+}
+
+fn forward_first(forward: string) -> string {
+    let end = str_find_byte(forward, "\0", 0);
+    if end < 0 {
+        return forward;
+    }
+    return str_slice_bytes(forward, 0, end);
+}
+
+fn forward_pop(forward: string) -> string {
+    let end = str_find_byte(forward, "\0", 0);
+    if end < 0 {
+        return "";
+    }
+    return str_slice_bytes(forward, end + 1, str_byte_len(forward));
+}
+
+fn forward_push(forward: string, url: string) -> string {
+    if url == "" {
+        return forward;
+    }
+    return url + "\0" + forward;
+}
+
+fn print_history(history: string, current_url: string) {
+    if history == "" {
+        print("history is empty");
+    } else {
+        print(str_replace(history, "\0", "\n"));
+    }
+    print("current: " + current_url);
+}
+
+fn main() -> i32 {
+    let mut current_url = "about:blank";
+    let mut current_html = "";
+    let mut history = "";
+    let mut forward = "";
+
+    if args_count() > 0 {
+        let first = arg_at(0);
+        if first == "--help" || first == "-h" {
+            print("usage: mathlog-browser URL [--links]");
+            print("       mathlog-browser       (interactive prompt)");
+            return 0;
+        }
+        current_url = first;
+        if current_url != "about:blank" && !str_starts_with(current_url, "http://") && !str_starts_with(current_url, "https://") {
+            current_url = "http://" + current_url;
+        }
+        current_html = fetch_url(current_url);
+        current_url = fetched_url(current_url);
+        let shown = show_page(current_url, current_html);
+        if args_count() > 1 && arg_at(1) == "--links" {
+            print_links(extract_links(current_html, current_url));
+        }
+        return shown;
+    }
+
+    print("Mathlog Browser 0.1 — a Mathlog text browser for Linux");
+    print("Type 'help' for commands, or pass a URL as the first argument.");
+    while true {
+        print("mathlog> ");
+        let command = str_trim(read_line());
+        // An empty line also ends input when stdin is closed (pipes and CI).
+        if command == "" {
+            break;
+        }
+        if command == "quit" || command == "exit" {
+            break;
+        }
+        if command == "help" {
+            print("commands: open URL | back | forward | reload | links | history | url | save PATH | quit");
+            continue;
+        }
+        if command == "links" {
+            print_links(extract_links(current_html, current_url));
+            continue;
+        }
+        if command == "history" {
+            print_history(history, current_url);
+            continue;
+        }
+        if command == "url" {
+            print(current_url);
+            continue;
+        }
+        if command == "back" {
+            let previous = history_last(history);
+            if previous == "" {
+                print("no previous page");
+                continue;
+            }
+            let loaded = fetch_url(previous);
+            if previous != "about:blank" && http_error() != "" {
+                print("error: " + http_error());
+                continue;
+            }
+            let loaded_url = fetched_url(previous);
+            history = history_pop(history);
+            forward = forward_push(forward, current_url);
+            current_url = loaded_url;
+            current_html = loaded;
+            let shown = show_page(current_url, current_html);
+            continue;
+        }
+        if command == "forward" {
+            let next = forward_first(forward);
+            if next == "" {
+                print("no next page");
+                continue;
+            }
+            let loaded = fetch_url(next);
+            if next != "about:blank" && http_error() != "" {
+                print("error: " + http_error());
+                continue;
+            }
+            let loaded_url = fetched_url(next);
+            forward = forward_pop(forward);
+            history = history_add(history, current_url);
+            current_url = loaded_url;
+            current_html = loaded;
+            let shown = show_page(current_url, current_html);
+            continue;
+        }
+        if command == "reload" {
+            let loaded = fetch_url(current_url);
+            if current_url != "about:blank" && http_error() != "" {
+                print("error: " + http_error());
+                continue;
+            }
+            current_url = fetched_url(current_url);
+            current_html = loaded;
+            let shown = show_page(current_url, current_html);
+            continue;
+        }
+        if str_starts_with(command, "save ") {
+            let path = str_trim(str_slice_bytes(command, 5, str_byte_len(command)));
+            let result = file_write(path, current_html);
+            if result == 0 {
+                print("saved " + path);
+            } else {
+                print("save error: " + file_error());
+            }
+            continue;
+        }
+
+        let mut url = command;
+        if str_starts_with(command, "open ") {
+            url = str_trim(str_slice_bytes(command, 5, str_byte_len(command)));
+        }
+        if url != "about:blank" && !str_starts_with(url, "http://") && !str_starts_with(url, "https://") {
+            url = "http://" + url;
+        }
+        let loaded = fetch_url(url);
+        if url != "about:blank" && http_error() != "" {
+            print("error: " + http_error());
+            continue;
+        }
+        let loaded_url = fetched_url(url);
+        history = history_add(history, current_url);
+        forward = "";
+        current_url = loaded_url;
+        current_html = loaded;
+        let shown = show_page(current_url, current_html);
+    }
+    return 0;
+}

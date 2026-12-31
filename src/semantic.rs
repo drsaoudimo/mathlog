@@ -30,8 +30,14 @@ pub fn analyze(program: &Program) -> Result<SemanticInfo> {
 /// Noms résolus avant les fonctions utilisateur par l'interpréteur, le
 /// vérificateur de types et les backends (voir `eval_call` / `check_call`).
 pub const BUILTIN_FUNCTIONS: &[&str] = &[
-    "abs", "acos", "asin", "atan", "ceil", "char_at", "cos", "floor", "format_hm", "len", "pi",
-    "print", "print_raw", "round", "sin", "sqrt", "str_contains", "str_slice", "tan",
+    "abs", "acos", "asin", "atan", "array_join", "array_push", "args_count", "arg_at", "ceil", "char_at", "cos",
+    "eprint", "file_error", "file_read", "file_write", "floor", "format_hm", "getenv",
+    "http_content_type", "http_error", "http_final_url", "http_get", "http_header",
+    "http_status", "len", "format_i64", "pi", "print", "print_raw", "read_line", "round", "sin", "sqrt",
+    "str_contains", "str_ends_with", "str_find", "str_find_byte", "str_lower", "str_ascii_lower",
+    "str_replace",
+    "str_slice", "str_slice_bytes", "str_starts_with", "str_trim", "str_upper", "str_byte_len",
+    "tan", "url_resolve",
 ];
 
 #[derive(Default)]

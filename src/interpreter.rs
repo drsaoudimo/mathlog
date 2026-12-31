@@ -809,6 +809,232 @@ impl Interpreter {
                     )),
                 }
             }
+            // Operating-system and string facilities.  The implementations
+            // live in `host.rs`; the interpreter and native backends share the
+            // same Mathlog-level API.
+            "array_push" => {
+                if values.len() != 2 {
+                    return Err(MathlogError::at("'array_push' expects two arguments", *span));
+                }
+                let mut items = match &values[0] {
+                    Value::Array(items) => items.clone(),
+                    other => {
+                        return Err(MathlogError::at(
+                            format!("'array_push' expects an array, got {}", other.type_name()),
+                            *span,
+                        ))
+                    }
+                };
+                let item = arg_string(&values, 1, *span)?;
+                items.push(Value::String(item));
+                Ok(Value::Array(items))
+            }
+            "array_join" => {
+                if values.len() != 2 {
+                    return Err(MathlogError::at("'array_join' expects two arguments", *span));
+                }
+                let items = match &values[0] {
+                    Value::Array(items) => items,
+                    other => {
+                        return Err(MathlogError::at(
+                            format!("'array_join' expects an array, got {}", other.type_name()),
+                            *span,
+                        ))
+                    }
+                };
+                let separator = arg_string(&values, 1, *span)?;
+                let mut parts = Vec::with_capacity(items.len());
+                for item in items {
+                    match item {
+                        Value::String(part) => parts.push(part.clone()),
+                        other => {
+                            return Err(MathlogError::at(
+                                format!("'array_join' expects strings, got {}", other.type_name()),
+                                *span,
+                            ))
+                        }
+                    }
+                }
+                Ok(Value::String(parts.join(&separator)))
+            }
+            "args_count" => {
+                if !values.is_empty() {
+                    return Err(MathlogError::at("'args_count' takes no arguments", *span));
+                }
+                Ok(Value::I64(crate::host::ml_args_count()))
+            }
+            "format_i64" => {
+                if values.len() != 1 {
+                    return Err(MathlogError::at("'format_i64' expects one argument", *span));
+                }
+                Ok(Value::String(crate::host::ml_format_i64(arg_i64(
+                    &values, 0, *span,
+                )?)))
+            }
+            "arg_at" => {
+                if values.len() != 1 {
+                    return Err(MathlogError::at("'arg_at' expects one argument", *span));
+                }
+                Ok(Value::String(crate::host::ml_arg_at(arg_i64(&values, 0, *span)?)))
+            }
+            "http_get" => {
+                if values.len() != 1 {
+                    return Err(MathlogError::at("'http_get' expects one argument", *span));
+                }
+                let url = arg_string(&values, 0, *span)?;
+                Ok(Value::String(crate::host::ml_http_get(&url)))
+            }
+            "http_status" => {
+                if !values.is_empty() {
+                    return Err(MathlogError::at("'http_status' takes no arguments", *span));
+                }
+                Ok(Value::I64(crate::host::ml_http_status()))
+            }
+            "http_content_type" | "http_error" | "http_final_url" | "file_error" => {
+                if !values.is_empty() {
+                    return Err(MathlogError::at(
+                        format!("'{name}' takes no arguments"),
+                        *span,
+                    ));
+                }
+                let value = match name.as_str() {
+                    "http_content_type" => crate::host::ml_http_content_type(),
+                    "http_error" => crate::host::ml_http_error(),
+                    "http_final_url" => crate::host::ml_http_final_url(),
+                    _ => crate::host::ml_file_error(),
+                };
+                Ok(Value::String(value))
+            }
+            "http_header" => {
+                if values.len() != 1 {
+                    return Err(MathlogError::at("'http_header' expects one argument", *span));
+                }
+                let header = arg_string(&values, 0, *span)?;
+                Ok(Value::String(crate::host::ml_http_header(&header)))
+            }
+            "file_read" => {
+                if values.len() != 1 {
+                    return Err(MathlogError::at("'file_read' expects one argument", *span));
+                }
+                let path = arg_string(&values, 0, *span)?;
+                Ok(Value::String(crate::host::ml_file_read(&path)))
+            }
+            "file_write" => {
+                if values.len() != 2 {
+                    return Err(MathlogError::at("'file_write' expects two arguments", *span));
+                }
+                let path = arg_string(&values, 0, *span)?;
+                let contents = arg_string(&values, 1, *span)?;
+                Ok(Value::I64(crate::host::ml_file_write(&path, &contents)))
+            }
+            "read_line" => {
+                if !values.is_empty() {
+                    return Err(MathlogError::at("'read_line' takes no arguments", *span));
+                }
+                Ok(Value::String(crate::host::ml_read_line()))
+            }
+            "eprint" => {
+                if values.len() != 1 {
+                    return Err(MathlogError::at("'eprint' expects one argument", *span));
+                }
+                let text = arg_string(&values, 0, *span)?;
+                Ok(Value::I64(crate::host::ml_eprint(&text)))
+            }
+            "getenv" => {
+                if values.len() != 1 {
+                    return Err(MathlogError::at("'getenv' expects one argument", *span));
+                }
+                let name = arg_string(&values, 0, *span)?;
+                Ok(Value::String(crate::host::ml_getenv(&name)))
+            }
+            "str_byte_len" => {
+                if values.len() != 1 {
+                    return Err(MathlogError::at("'str_byte_len' expects one argument", *span));
+                }
+                let text = arg_string(&values, 0, *span)?;
+                Ok(Value::I64(crate::host::ml_str_byte_len(&text)))
+            }
+            "str_find_byte" => {
+                if values.len() != 3 {
+                    return Err(MathlogError::at("'str_find_byte' expects three arguments", *span));
+                }
+                let text = arg_string(&values, 0, *span)?;
+                let needle = arg_string(&values, 1, *span)?;
+                let start = arg_i64(&values, 2, *span)?;
+                Ok(Value::I64(crate::host::ml_str_find_byte(&text, &needle, start)))
+            }
+            "str_slice_bytes" => {
+                if values.len() != 3 {
+                    return Err(MathlogError::at("'str_slice_bytes' expects three arguments", *span));
+                }
+                let text = arg_string(&values, 0, *span)?;
+                let start = arg_i64(&values, 1, *span)?;
+                let end = arg_i64(&values, 2, *span)?;
+                Ok(Value::String(crate::host::ml_str_slice_bytes(
+                    &text, start, end,
+                )))
+            }
+            "str_find" => {
+                if values.len() != 2 {
+                    return Err(MathlogError::at("'str_find' expects two arguments", *span));
+                }
+                let haystack = arg_string(&values, 0, *span)?;
+                let needle = arg_string(&values, 1, *span)?;
+                Ok(Value::I64(crate::host::ml_str_find(&haystack, &needle)))
+            }
+            "str_lower" | "str_upper" | "str_trim" | "str_ascii_lower" => {
+                if values.len() != 1 {
+                    return Err(MathlogError::at(
+                        format!("'{name}' expects one argument"),
+                        *span,
+                    ));
+                }
+                let text = arg_string(&values, 0, *span)?;
+                let result = match name.as_str() {
+                    "str_lower" => crate::host::ml_str_lower(&text),
+                    "str_ascii_lower" => crate::host::ml_str_ascii_lower(&text),
+                    "str_upper" => crate::host::ml_str_upper(&text),
+                    _ => crate::host::ml_str_trim(&text),
+                };
+                Ok(Value::String(result))
+            }
+            "str_replace" => {
+                if values.len() != 3 {
+                    return Err(MathlogError::at("'str_replace' expects three arguments", *span));
+                }
+                let text = arg_string(&values, 0, *span)?;
+                let needle = arg_string(&values, 1, *span)?;
+                let replacement = arg_string(&values, 2, *span)?;
+                Ok(Value::String(crate::host::ml_str_replace(
+                    &text,
+                    &needle,
+                    &replacement,
+                )))
+            }
+            "str_starts_with" | "str_ends_with" => {
+                if values.len() != 2 {
+                    return Err(MathlogError::at(
+                        format!("'{name}' expects two arguments"),
+                        *span,
+                    ));
+                }
+                let text = arg_string(&values, 0, *span)?;
+                let part = arg_string(&values, 1, *span)?;
+                let result = if name == "str_starts_with" {
+                    crate::host::ml_str_starts_with(&text, &part)
+                } else {
+                    crate::host::ml_str_ends_with(&text, &part)
+                };
+                Ok(Value::Bool(result))
+            }
+            "url_resolve" => {
+                if values.len() != 2 {
+                    return Err(MathlogError::at("'url_resolve' expects two arguments", *span));
+                }
+                let base = arg_string(&values, 0, *span)?;
+                let relative = arg_string(&values, 1, *span)?;
+                Ok(Value::String(crate::host::ml_url_resolve(&base, &relative)))
+            }
             _ => self.call_function(name, values),
         }
     }
@@ -1518,6 +1744,30 @@ fn arg_f64(values: &[Value], index: usize, span: Span) -> Result<f64> {
             format!("expected a number, got {}", other.type_name()),
             span,
         )),
+    }
+}
+
+fn arg_string(values: &[Value], index: usize, span: Span) -> Result<String> {
+    match values.get(index) {
+        Some(Value::String(value)) => Ok(value.clone()),
+        Some(other) => Err(MathlogError::at(
+            format!("expected a string, got {}", other.type_name()),
+            span,
+        )),
+        None => Err(MathlogError::at("missing string argument", span)),
+    }
+}
+
+fn arg_i64(values: &[Value], index: usize, span: Span) -> Result<i64> {
+    match values.get(index) {
+        Some(Value::I32(value)) => Ok(i64::from(*value)),
+        Some(Value::I64(value)) => Ok(*value),
+        Some(Value::U8(value)) => Ok(i64::from(*value)),
+        Some(other) => Err(MathlogError::at(
+            format!("expected an integer, got {}", other.type_name()),
+            span,
+        )),
+        None => Err(MathlogError::at("missing integer argument", span)),
     }
 }
 
