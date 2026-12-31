@@ -1074,7 +1074,7 @@ fn js_statement_end(s: string, start: i64) -> i64 {
     let mut brace: i64 = 0;
     let mut first: i64 = js_skip(s, start);
     let mut function_stmt: bool = js_keyword_at(s, first, "function");
-    let mut control_stmt: bool = js_keyword_at(s, first, "if") || js_keyword_at(s, first, "while");
+    let mut control_stmt: bool = js_keyword_at(s, first, "if") || js_keyword_at(s, first, "while") || js_keyword_at(s, first, "for");
     let mut i: i64 = start;
     while i < len(s) {
         let mut c: string = js_ch(s, i);
@@ -1228,15 +1228,18 @@ fn js_exec_while(statement: string, program: string, env: string) -> string {
     let mut body: string = str_slice(s, body_open + 1, body_close);
     let mut current: string = env;
     let mut iterations: i64 = 0;
+    let mut base_depth: f64 = js_loop_depth(current);
     // Check the condition before rejecting the next iteration.  A loop that
     // finishes exactly at the limit is valid; only a still-true condition at
     // the limit is an error.
     while iterations <= 10000 {
+        current = js_env_assign(current, "__loop_depth", js_num(base_depth + 1.0));
         let mut value: string = js_eval(condition_source, program, current);
         if js_is_error(value) {
             return value;
         }
         if !js_truth(value) {
+            current = js_env_assign(current, "__loop_depth", js_num(base_depth));
             return current;
         }
         if iterations == 10000 {
@@ -1248,11 +1251,221 @@ fn js_exec_while(statement: string, program: string, env: string) -> string {
         }
         current = result;
         if js_env_has(current, "__return") {
+            current = js_env_assign(current, "__loop_depth", js_num(base_depth));
             return current;
         }
+        if js_env_has(current, "__break") {
+            current = js_env_remove(current, "__break");
+            current = js_env_assign(current, "__loop_depth", js_num(base_depth));
+            return current;
+        }
+        current = js_env_remove(current, "__continue");
+        current = js_env_assign(current, "__loop_depth", js_num(base_depth + 1.0));
         iterations = iterations + 1;
     }
     return js_error("loop iteration limit exceeded");
+}
+
+fn js_for_update(update: string, program: string, env: string) -> string {
+    let mut s: string = str_trim(update);
+    if s == "" {
+        return env;
+    }
+    let mut last: i64 = len(s) - 1;
+    if js_ch(s, last) == ";" {
+        s = str_trim(str_slice(s, 0, last));
+    }
+    if s == "" {
+        return env;
+    }
+    let mut n: i64 = len(s);
+    if n >= 2 && js_ch(s, n - 1) == "+" && js_ch(s, n - 2) == "+" {
+        let mut name: string = str_trim(str_slice(s, 0, n - 2));
+        if js_ident(name) {
+            let mut cur: string = js_env_get(env, name);
+            if js_is_error(cur) {
+                return cur;
+            }
+            return js_env_assign(env, name, js_num(js_number_value(cur) + 1.0));
+        }
+        return js_error("invalid ++ target: " + s);
+    }
+    if n >= 2 && js_ch(s, n - 1) == "-" && js_ch(s, n - 2) == "-" {
+        let mut name: string = str_trim(str_slice(s, 0, n - 2));
+        if js_ident(name) {
+            let mut cur: string = js_env_get(env, name);
+            if js_is_error(cur) {
+                return cur;
+            }
+            return js_env_assign(env, name, js_num(js_number_value(cur) - 1.0));
+        }
+        return js_error("invalid -- target: " + s);
+    }
+    let mut op: i64 = str_find(s, "+=");
+    let mut opstr: string = "+=";
+    if op < 0 {
+        op = str_find(s, "-=");
+        opstr = "-=";
+    }
+    if op < 0 {
+        op = str_find(s, "*=");
+        opstr = "*=";
+    }
+    if op < 0 {
+        op = str_find(s, "/=");
+        opstr = "/=";
+    }
+    if op >= 0 {
+        let mut name: string = str_trim(str_slice(s, 0, op));
+        let mut rhs: string = str_trim(str_slice(s, op + 2, len(s)));
+        if js_ident(name) {
+            let mut cur: string = js_env_get(env, name);
+            if js_is_error(cur) {
+                return cur;
+            }
+            let mut rv: string = js_eval(rhs, program, env);
+            if js_is_error(rv) {
+                return rv;
+            }
+            let mut cv: f64 = js_number_value(cur);
+            let mut nv: f64 = js_number_value(rv);
+            let mut out: f64 = cv;
+            if opstr == "+=" {
+                out = cv + nv;
+            } else if opstr == "-=" {
+                out = cv - nv;
+            } else if opstr == "*=" {
+                out = cv * nv;
+            } else {
+                out = cv / nv;
+            }
+            return js_env_assign(env, name, js_num(out));
+        }
+        return js_error("invalid compound assignment target: " + s);
+    }
+    return js_exec_statement(s, program, env);
+}
+
+fn js_exec_for(statement: string, program: string, env: string) -> string {
+    let mut s: string = str_trim(statement);
+    let mut open: i64 = js_skip(s, 3);
+    if js_ch(s, open) != "(" {
+        return js_error("for expects '('");
+    }
+    let mut close: i64 = js_matching(s, open, "(", ")");
+    if close < 0 {
+        return js_error("unclosed for header");
+    }
+    let header: string = str_slice(s, open + 1, close);
+    let mut body_open: i64 = js_skip(s, close + 1);
+    if js_ch(s, body_open) != "{" {
+        return js_error("for bodies must use braces");
+    }
+    let mut body_close: i64 = js_matching(s, body_open, "{", "}");
+    if body_close < 0 {
+        return js_error("unclosed for body");
+    }
+    let body: string = str_slice(s, body_open + 1, body_close);
+    let mut semi1: i64 = -1;
+    let mut semi2: i64 = -1;
+    let mut paren: i64 = 0;
+    let mut bracket: i64 = 0;
+    let mut brace: i64 = 0;
+    let mut i: i64 = 0;
+    while i < len(header) {
+        let mut c: string = js_ch(header, i);
+        if c == "(" {
+            paren = paren + 1;
+        } else if c == ")" {
+            paren = paren - 1;
+        } else if c == "[" {
+            bracket = bracket + 1;
+        } else if c == "]" {
+            bracket = bracket - 1;
+        } else if c == "{" {
+            brace = brace + 1;
+        } else if c == "}" {
+            brace = brace - 1;
+        } else if c == ";" && paren == 0 && bracket == 0 && brace == 0 {
+            if semi1 < 0 {
+                semi1 = i;
+            } else if semi2 < 0 {
+                semi2 = i;
+            }
+        }
+        i = i + 1;
+    }
+    if semi1 < 0 {
+        return js_error("for expects (init; cond; update)");
+    }
+    let init: string = str_trim(str_slice(header, 0, semi1));
+    let mut cond: string = "";
+    let mut update: string = "";
+    if semi2 < 0 {
+        cond = str_trim(str_slice(header, semi1 + 1, len(header)));
+    } else {
+        cond = str_trim(str_slice(header, semi1 + 1, semi2));
+        update = str_trim(str_slice(header, semi2 + 1, len(header)));
+    }
+    let mut current: string = env;
+    if init != "" {
+        let ir: string = js_exec_statement(init, program, current);
+        if js_is_error(ir) {
+            return ir;
+        }
+        current = ir;
+    }
+    let mut condition_source: string = cond;
+    if condition_source == "" {
+        condition_source = "true";
+    }
+    let mut iterations: i64 = 0;
+    let mut base_depth: f64 = js_loop_depth(current);
+    while iterations <= 10000 {
+        current = js_env_assign(current, "__loop_depth", js_num(base_depth + 1.0));
+        let cv: string = js_eval(condition_source, program, current);
+        if js_is_error(cv) {
+            return cv;
+        }
+        if !js_truth(cv) {
+            current = js_env_assign(current, "__loop_depth", js_num(base_depth));
+            return current;
+        }
+        if iterations == 10000 {
+            return js_error("loop iteration limit exceeded");
+        }
+        let br: string = js_exec_source(body, program, current);
+        if js_is_error(br) {
+            return br;
+        }
+        current = br;
+        if js_env_has(current, "__return") {
+            current = js_env_assign(current, "__loop_depth", js_num(base_depth));
+            return current;
+        }
+        if js_env_has(current, "__break") {
+            current = js_env_remove(current, "__break");
+            current = js_env_assign(current, "__loop_depth", js_num(base_depth));
+            return current;
+        }
+        current = js_env_remove(current, "__continue");
+        current = js_env_assign(current, "__loop_depth", js_num(base_depth + 1.0));
+        let ur: string = js_for_update(update, program, current);
+        if js_is_error(ur) {
+            return ur;
+        }
+        current = ur;
+        iterations = iterations + 1;
+    }
+    return js_error("loop iteration limit exceeded");
+}
+
+fn js_loop_depth(env: string) -> f64 {
+    let mut v: string = js_env_get(env, "__loop_depth");
+    if js_is_error(v) {
+        return 0.0;
+    }
+    return js_number_value(v);
 }
 
 fn js_exec_statement(statement: string, program: string, env: string) -> string {
@@ -1265,6 +1478,21 @@ fn js_exec_statement(statement: string, program: string, env: string) -> string 
     }
     if js_keyword_at(s, 0, "while") {
         return js_exec_while(s, program, env);
+    }
+    if js_keyword_at(s, 0, "for") {
+        return js_exec_for(s, program, env);
+    }
+    if s == "break" || s == "break;" {
+        if js_loop_depth(env) > 0.0 {
+            return js_env_assign(env, "__break", js_num(1.0));
+        }
+        return js_error("break outside loop");
+    }
+    if s == "continue" || s == "continue;" {
+        if js_loop_depth(env) > 0.0 {
+            return js_env_assign(env, "__continue", js_num(1.0));
+        }
+        return js_error("continue outside loop");
     }
     if s == "return" || str_starts_with(s, "return ") || str_starts_with(s, "return\t") || str_starts_with(s, "return\n") {
         let mut rest: string = str_trim(str_slice(s, 6, len(s)));
@@ -1399,7 +1627,8 @@ fn js_exec_source(source: string, program: string, env: string) -> string {
         if end < len(clean_source) && js_ch(clean_source, end) == "}"
             && (js_keyword_at(clean_source, first, "function")
                 || js_keyword_at(clean_source, first, "if")
-                || js_keyword_at(clean_source, first, "while")) {
+                || js_keyword_at(clean_source, first, "while")
+                || js_keyword_at(clean_source, first, "for")) {
             statement_end = end + 1;
         }
         let mut statement: string = str_trim(str_slice(clean_source, p, statement_end));
@@ -1417,6 +1646,9 @@ fn js_exec_source(source: string, program: string, env: string) -> string {
         }
         current = result;
         if js_env_has(current, "__return") {
+            return current;
+        }
+        if js_env_has(current, "__break") || js_env_has(current, "__continue") {
             return current;
         }
     }
@@ -1455,10 +1687,17 @@ fn js_call_user(name: string, args: string, program: string, env: string) -> str
         local = js_env_set(local, param, value);
         i = i + 1;
     }
+    let mut saved_depth: f64 = js_loop_depth(env);
+    local = js_env_assign(local, "__loop_depth", js_num(0.0));
+    local = js_env_remove(local, "__break");
+    local = js_env_remove(local, "__continue");
     let mut result: string = js_exec_source(js_fn_body(decl), program, local);
     if js_is_error(result) {
         return result;
     }
+    result = js_env_assign(result, "__loop_depth", js_num(saved_depth));
+    result = js_env_remove(result, "__break");
+    result = js_env_remove(result, "__continue");
     if js_env_has(result, "__return") {
         return js_env_get(result, "__return");
     }

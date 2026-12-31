@@ -111,4 +111,13 @@ assert.strictEqual(elements.output.textContent, "4:// not a comment", "comments,
 const loopError = raw('js_exec("while (true) { }", "")');
 assert.strictEqual(loopError, "E:loop iteration limit exceeded", "infinite loops must hit the iteration limit");
 
+run('var sum = 0; for (var i = 0; i < 5; i = i + 1) { sum = sum + i; } document.getElementById("output").textContent = String(sum);');
+assert.strictEqual(elements.output.textContent, "10", "for loop with i = i + 1 failed");
+
+run('var c = 0; for (var k = 0; k < 3; k++) { c = c + 1; } document.getElementById("output").textContent = String(c);');
+assert.strictEqual(elements.output.textContent, "3", "for loop with ++ update failed");
+
+run('var f = 0; for (var z = 0; z < 10; z += 3) { f = f + 1; } document.getElementById("output").textContent = String(f);');
+assert.strictEqual(elements.output.textContent, "4", "for loop with += update failed");
+
 console.log("ok graphical browser: DOM, JS subset, comments, control flow, functions, events, sanitizing, and history");
